@@ -9,8 +9,9 @@
 import { z } from 'zod'
 import { type ScopeManager } from '../state/ScopeManager.js'
 import { computedSignal } from '../state/signal.js'
-import { integerFormsFor, type IntegerForm } from './integerForms.js'
 import {
+  indexTranslatedNouns,
+  indexTranslatedStrings,
   renderTranslatedString,
   translatedNounForCount,
   translatedNounHeading,
@@ -92,68 +93,16 @@ const EMPTY_INDEX: PageTranslationsIndex = Object.freeze({
   nouns: new Map<string, HilosTranslatedNoun>(),
 })
 
-function requiredFormsFor(tag: string): readonly IntegerForm[] | null {
-  try {
-    return integerFormsFor(tag)
-  } catch {
-    return null
-  }
-}
-
-function hasAllForms(
-  forms: Readonly<Record<string, string>>,
-  required: readonly IntegerForm[],
-): boolean {
-  return required.every((form) => Object.hasOwn(forms, form))
-}
-
-function isValidTranslatedString(entry: HilosTranslatedString): boolean {
-  if (entry.tag === null) {
-    return entry.text === null
-  }
-  const required = requiredFormsFor(entry.tag)
-  if (required === null || entry.text === null) {
-    return false
-  }
-  if (entry.number === null) {
-    return true
-  }
-
-  return hasAllForms(entry.text, required)
-}
-
-function isValidTranslatedNoun(entry: HilosTranslatedNoun): boolean {
-  if (entry.tag === null) {
-    return entry.title === null && entry.forms === null
-  }
-  const required = requiredFormsFor(entry.tag)
-  if (required === null || entry.title === null || entry.forms === null) {
-    return false
-  }
-
-  return hasAllForms(entry.forms, required)
-}
-
 function parsePageTranslations(raw: unknown): PageTranslationsIndex {
   const parsed = pageTranslationsPayloadSchema.safeParse(raw)
   if (!parsed.success) {
     return EMPTY_INDEX
   }
 
-  const strings = new Map<string, HilosTranslatedString>()
-  for (const entry of parsed.data.strings) {
-    if (strings.has(entry.key) || !isValidTranslatedString(entry)) {
-      return EMPTY_INDEX
-    }
-    strings.set(entry.key, entry)
-  }
-
-  const nouns = new Map<string, HilosTranslatedNoun>()
-  for (const entry of parsed.data.nouns) {
-    if (nouns.has(entry.key) || !isValidTranslatedNoun(entry)) {
-      return EMPTY_INDEX
-    }
-    nouns.set(entry.key, entry)
+  const strings = indexTranslatedStrings(parsed.data.strings)
+  const nouns = indexTranslatedNouns(parsed.data.nouns)
+  if (strings === null || nouns === null) {
+    return EMPTY_INDEX
   }
 
   return { strings, nouns }

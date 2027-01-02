@@ -15,6 +15,7 @@ import {
   current,
   first,
   legalContext,
+  openedPageWorld,
   substantial,
   termsAgreement,
   termsAgreements,
@@ -248,6 +249,45 @@ describe('the Terms page store', () => {
     expect(world.store.agreement.get()).toBe(before)
     expect(world.store.terms.get()).toEqual(termsSection)
     world.stop()
+  })
+
+  it('takes the answer to its repeat, not a late one to the opening before it, and leaves the next page its answer', () => {
+    const world = openedPageWorld('hilos_terms')
+    const covered = termsAgreements(termsAgreement('covered', substantial))
+    const lapsed = termsAgreements(
+      termsAgreement('lapsed', current, '2026-10-01'),
+    )
+    world.answer('hilos_terms', 1, {
+      legalTerms: termsSection,
+      legalAgreements: covered,
+    })
+    const store = createHilosLegalTermsStore(world.context)
+    const stop = store.start()
+    try {
+      world.group(lapsed)
+      expect(resubscribes(world.frames())).toHaveLength(2)
+      world.answer('hilos_terms', 1, {
+        legalTerms: { ...termsSection, clauses: [] },
+        legalAgreements: covered,
+      })
+      expect(store.terms.get()).toEqual(termsSection)
+      world.answer('hilos_terms', 2, {
+        legalTerms: termsSectionBehind,
+        legalAgreements: lapsed,
+      })
+      expect(store.terms.get()).toEqual(termsSectionBehind)
+      expect(store.agreement.get()?.standing).toBe('lapsed')
+
+      world.pages.subscribe('hilos_about')
+      expect(resubscribes(world.frames())).toHaveLength(3)
+      world.answer('hilos_about', 3, { greeting: 'About this site' })
+      expect(world.context.scopes.page()?.data.signal('greeting').get()).toBe(
+        'About this site',
+      )
+    } finally {
+      stop()
+      world.context.connection.close()
+    }
   })
 
   it('takes a frame that moved only the privacy policy without asking again', () => {

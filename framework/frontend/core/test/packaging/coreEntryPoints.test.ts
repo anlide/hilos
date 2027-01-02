@@ -188,6 +188,8 @@ const translatedTextValues = [
 const translatedTextTypes = ['HilosTranslatedNoun', 'HilosTranslatedString']
 const pageTranslationsValues = ['pageTranslations'] as const
 const pageTranslationsTypes = ['HilosPageTranslations']
+const groupTranslationsValues = ['groupTranslations'] as const
+const groupTranslationsTypes = ['HilosGroupTranslations']
 const languageWindowValues = [
   'chooseInLanguageWindow',
   'closeLanguageWindow',
@@ -1686,6 +1688,9 @@ describe('core public entries', () => {
     for (const name of pageTranslationsValues) {
       expect(base[name], name).toBeTypeOf('function')
     }
+    for (const name of groupTranslationsValues) {
+      expect(base[name], name).toBeTypeOf('function')
+    }
     for (const name of languageWindowValues) {
       expect(base, name).toHaveProperty(name)
     }
@@ -2047,6 +2052,16 @@ describe('core public entries', () => {
       expect(baseExports.get(name), name).toBeDefined()
       expect(baseExports.get(name), name).toBe(
         pageTranslationsExports.get(name),
+      )
+    }
+    const groupTranslationsExports = exportsOf('language/groupTranslations.ts')
+    for (const name of [
+      ...groupTranslationsValues,
+      ...groupTranslationsTypes,
+    ]) {
+      expect(baseExports.get(name), name).toBeDefined()
+      expect(baseExports.get(name), name).toBe(
+        groupTranslationsExports.get(name),
       )
     }
     const languageMenuExports = exportsOf('language/languageMenu.ts')
@@ -2751,6 +2766,8 @@ describe('core public entries', () => {
     'routing/hilosPageIdentity.ts',
     'routing/hilosPageInstanceName.ts',
     'language/pageTranslations.ts',
+    'language/groupTranslations.ts',
+    'language/translatedGroups.ts',
     'state/viewMode.ts',
   ])('keeps reviewed owner %s in the eager source path inventory', (name) => {
     const inventory = JSON.parse(

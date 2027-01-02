@@ -177,8 +177,9 @@ Where a choice lives:
   and, when a variant was chosen, `hilos_user.locale_id`. The browser changes it through
   the `hilos_language_choice` action with `{languageId, localeId}`. The ladder input is the
   choice of the account; a guest choice is not substituted for a signed-in person.
-  All of that person's tabs, on every device and every node, switch at once
-  and without a reload, by the same path the theme takes; see [theme.md](theme.md).
+  All of that person's tabs, on every device and every node, switch without a
+  reload, each tab [as a whole](../frontend/core-and-connection.md#another-language-reaches-the-screen-whole).
+  The choice reaches them by the same path the theme takes; see [theme.md](theme.md).
   The cluster theme test [cluster theme account choices and reset reach independent sessions on every master](../../../demo/roblox-game-server/tests/e2e/cluster/live/theme.spec.ts#L584)
   checks the shared session-state fan-out path.
 
@@ -188,16 +189,22 @@ session row, a signed-in person's from the account. It is handed over as
 stored, even when it is not available now and the tab shows another language;
 null means nothing was chosen or the project lacks the I18N feature. A signed-in
 person's session row may still hold a guest choice; it is not read. The mark of
-the language window moves by this frame of the server, not by the press.
+the language window moves by this frame of the server, not by the press, and in
+one step with the tab's language: when that waits for
+[the rest of its decision](../frontend/core-and-connection.md#another-language-reaches-the-screen-whole),
+the choice waits with it, so neither the mark nor the profile's Language row is
+drawn from the new choice beside the language the tab is leaving.
 
-In the browser the core reads the node off every response of the current socket
+In the browser the core reads the node off the responses of the current socket
 and publishes it as `hilosLanguageChoice` from `@hilos/core`, one for a guest
 and a signed-in person alike: it is what the window marks. A choice whose
 language is not available, or none, marks the tab's language without a region;
 a chosen region that is not available leaves the chosen language marked alone.
 On a language address the mark follows the address, see
 [On A Language Address](#on-a-language-address).
-A response without the node or with a malformed one keeps the last answer.
+A response without the node or with a malformed one keeps the last answer, and
+so does a response numbered below the latest decision the socket has named, or
+without a number after a numbered one.
 A press in the header menu or the language window sends the choice with
 `sendHilosLanguageChoice()`: a signed-in tab sends `hilos_language_choice`, a
 guest's tab `hilos_guest_language_choice`. Success applies nothing in the
@@ -299,9 +306,13 @@ Editions on language addresses and `hreflang` — HIL-130.
   `localeId`, `localeCode` and `formats`, the region's two keys null when no
   stored locale fits. The node itself is null in a project without the I18N
   feature, and while the default language has no row yet; the next frame
-  brings it. In the browser the core reads the node off every response of the
-  current socket and publishes it as `hilosTabLanguage` from `@hilos/core`; a
-  response without the node or with a malformed one keeps the last answer.
+  brings it. In the browser the core reads the node off the responses of the
+  current socket and publishes it as `hilosTabLanguage` from `@hilos/core`,
+  another language or region together with
+  [everything written in it](../frontend/core-and-connection.md#another-language-reaches-the-screen-whole);
+  a response without the node or with a malformed one keeps the last answer, and
+  so does a response numbered below the latest decision the socket has named, or
+  without a number after a numbered one.
 - A tab whose language its address names also learns the addresses of the
   other languages, `handshake_response.data.languageAddresses` (null on every
   other tab), which the core keeps for the language door and the window's mark;
@@ -318,8 +329,9 @@ Editions on language addresses and `hreflang` — HIL-130.
   including with I18N off, the key is absent. See
   [Translation Decisions On The Wire](#translation-decisions-on-the-wire).
 - The core sets the document's `lang` to the tab's language code and its `dir`
-  to `rtl` or `ltr` from that language's `rtl` flag. Both attributes update
-  at once, with no reload. A null node preserves their current values.
+  to `rtl` or `ltr` from that language's `rtl` flag, both in the step that
+  publishes the language, with no reload. A null node preserves their current
+  values.
 - A tab also learns the first day of the week of its region:
   `handshake_response.data.tabLanguage.formats.firstWeekday`, 0 = Sunday …
   6 = Saturday. In the browser `hilosTabPickerFactors()` from
@@ -358,7 +370,8 @@ Start with [the server's answer for this connection](#what-every-tab-knows).
 The existing I18N feature supplies the page's full reply and the shared
 `hilos_strings:<key>` replies from that connection's accepted decision.
 [Switching in place](#switching-in-place) repeats both deliveries for the
-current subscriptions. Applying them together in the browser is HIL-2998.
+current subscriptions, and the browser
+[applies them together](../frontend/core-and-connection.md#another-language-reaches-the-screen-whole).
 The in-place examples use the main address. [On a language address](#on-a-language-address)
 the existing rules for moving to another host still apply.
 
@@ -663,6 +676,18 @@ in catalog order. Each entry carries `key`, `tag`, `params`, `number`, and
 identity, connection, or parameter values. A phrase missed by the normal
 lookup keeps its key and parameter declarations with null tag and text.
 
+In the browser `groupTranslations(group)` from `@hilos/core/base`
+([`groupTranslations.ts`](../../../framework/frontend/core/src/language/groupTranslations.ts))
+opens `hilos_strings:<group>` and reads its latest answer with
+`string(key, values?, count?)`. The first call for a group opens it for the life
+of the document, and every later handle shares its one join and its strings, so
+a navigation neither drops them nor asks again. Until the first answer, after an
+empty or unreadable one and for a key the answer does not hold, `string()`
+returns `undefined`; a string without a translation shows its key. Each answer
+replaces the whole set, and a change of person or a lost socket leaves the words
+in place until the next one. No screen opens a group yet
+(first screen in HIL-3003).
+
 The library marks the catalog key as used after it assembles a complete
 successful answer, including an empty one, and before returning it for delivery.
 The mark is recorded once per key and lives until a clean start. Catalog reads,
@@ -700,7 +725,8 @@ sign-out string, the sole candidate is the complete framework `ru` entry
 
 On the connected Profile surface, the owner heading reads `Анна` from the
 permitted instance data. The Shared header will use the group response to
-show `Выйти` on both pages (not in the code yet — HIL-2998).
+show `Выйти` on both pages
+(not in the code yet — HIL-3003, HIL-3010, HIL-3017).
 See the Profile and Shared header rows of
 [First Screens In Each SDK](#first-screens-in-each-sdk) for the corresponding
 rendering.
@@ -712,24 +738,32 @@ available, with complete framework base entries and no project or variant
 overrides. The examples leave each project's language selection unchanged.
 The [lookup](#which-set-wins) is the same for any available language.
 
-With Users navigation, the Users list and the Shared header connected,
-applying the supplied navigation title, session heading value, sign-out value,
-`lang` and `dir` under one decision remains future work
-(not in the code yet — HIL-2998). The server already rebuilds the
+For each decision the server rebuilds the
 [current page answer](browser-source-fanout.md#page-translation-refresh) and
 [repeats the content of confirmed joins](browser-source-fanout.md#addressed-group-refresh)
 of the strings groups and of the language list.
 These deliveries use the existing page opening and group memberships.
+The browser gathers them under the number of the decision and applies the
+language, its formats, `lang`, `dir`, the page with its navigation, the
+language list and the shared strings in one step. What it waits for, in which
+order it applies the parts and where the wait ends are in
+[Another language reaches the screen whole](../frontend/core-and-connection.md#another-language-reaches-the-screen-whole).
+
+The table shows what the framework base set holds for Users. The navigation
+title and the direction already change on the screen. The sessions column will
+take its heading from the word of the page
+(not in the code yet — HIL-3001), and the Shared header its sign-out from the
+`layout` group (not in the code yet — HIL-3003, HIL-3010, HIL-3017).
 The Users and Shared header rows in
 [First Screens In Each SDK](#first-screens-in-each-sdk) cover the visible
 text and arrow.
 
-| Decision applied on Users | Supplied values from the framework base set for that decision, and document direction |
-|---|---|
-| `en` | `Users` · `Sessions` · `Sign out` · LTR (not in the code yet — HIL-2998) |
-| `ru` | `Пользователи` · `Сессии` · `Выйти` · LTR (not in the code yet — HIL-2998) |
-| `he` | `משתמשים` · `הפעלות` · `התנתקות` · RTL (not in the code yet — HIL-2998) |
-| Back to `en` | `Users` · `Sessions` · `Sign out` · LTR (not in the code yet — HIL-2998) |
+| Decision applied on Users | Navigation title and direction | Sessions heading and sign-out in the base set |
+|---|---|---|
+| `en` | `Users` · LTR | `Sessions` · `Sign out` |
+| `ru` | `Пользователи` · LTR | `Сессии` · `Выйти` |
+| `he` | `משתמשים` · RTL | `הפעלות` · `התנתקות` |
+| Back to `en` | `Users` · LTR | `Sessions` · `Sign out` |
 
 - For Users, prepare cell text with the word for every known count,
   including zero, and `—` only for an unknown count
@@ -746,17 +780,24 @@ text and arrow.
   `ru` sets again without another choice.
 - A reconnect ends the previous socket's delivery. A change of identity
   retires the previous generation. The server answers newly admitted pages
-  and groups from their current decision. The client reissues the needed
-  subscriptions after reconnect or a subscription reset
-  (not in the code yet — HIL-2998).
-- Apply the current page, navigation, shell groups, `lang` and `dir` together
-  without a reload or a frame mixing two decisions (not in the code yet — HIL-2998).
-- If the reader opens Profile during the switch, stop waiting for Users and
-  apply the current decision to Profile and the remaining groups
-  (not in the code yet — HIL-2998).
-- End the wait on refusal and ignore replies from an earlier page opening,
-  connection, identity or choice, even a late answer to the **first** `en`
-  in `en → ru → en` (not in the code yet — HIL-2998).
+  and groups from their current decision. On a new socket the client opens its
+  page and joins its translated groups again, each once.
+- On the same socket the client joins a translated group again after a change of
+  person, when protected mode lifts, after a refusal, when the wait for its
+  answer runs out, and under a new number over an unchanged language and region,
+  which tells that the server began a new generation and dropped the joins.
+  Causes that come with one `handshake_response` send one join, and after a
+  refusal the join goes out with the next such response that names a language.
+  Navigation sends no join.
+- The current page, its navigation, the joined groups, `lang` and `dir` change
+  together, without a reload. The agreed exception is the limit of the wait:
+  after it the screen can show two languages until the late part comes.
+- If the reader opens Profile during the switch, the wait for Users ends, and the
+  current decision is applied to Profile and the remaining groups.
+- A refusal ends the wait for its own part. An answer to an earlier page opening,
+  connection or choice is ignored, even a late answer to the **first** `en`
+  in `en → ru → en`. A change of person is a new decision, so an answer for the
+  person before is ignored by its number.
 
 ### Country Names
 
@@ -948,8 +989,8 @@ decides how to write it down.
 
 ## Switching Off
 
-- **A language.** Every open tab where it is active moves at once, with no
-  click from the person: a tab whose person chose it moves to the default
+- **A language.** Every open tab where it is active moves with no click from
+  the person: a tab whose person chose it moves to the default
   language, and a tab the ladder gave it moves wherever the ladder leads now.
   The choice is not erased and waits: when the language is switched on again,
   every tab it left returns.
@@ -963,8 +1004,8 @@ decides how to write it down.
   region again at once; when the variant is switched on again, the tab
   returns to it.
 - **A country.** Its variants stop being available. A chosen variant of that
-  country is treated as a switched-off variant, and the open tabs move at
-  once, the same way; when the country is switched on again, they return.
+  country is treated as a switched-off variant, and the open tabs move the
+  same way; when the country is switched on again, they return.
 - **The default language** cannot be switched off, so a tab always has a
   language to move to.
 

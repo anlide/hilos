@@ -41,6 +41,8 @@ import {
   captureCurrentSocket,
   capturePreparedSession,
   pageAnalyticsEnabled,
+  sendPageOpening,
+  sendPageSubscribe,
 } from '../connection/HilosConnection.js'
 import { HilosPages } from '../routing/hilosPages.js'
 import {
@@ -89,6 +91,7 @@ export interface PageSubscriptionConnection {
   readonly reconnectDragging: boolean
   [captureCurrentSocket]?: HilosConnection[typeof captureCurrentSocket]
   [pageAnalyticsEnabled]?: HilosConnection[typeof pageAnalyticsEnabled]
+  [sendPageOpening]?: HilosConnection[typeof sendPageOpening]
   send(text: string): boolean
   on<K extends keyof PageSubscriptionEventMap>(
     event: K,
@@ -1076,7 +1079,7 @@ export class PageSubscription {
     const text = JSON.stringify({ ...frame, ...pageViewFields(view) })
     if (!isCurrent()) return
 
-    const delivered = this.connection.send(text)
+    const delivered = sendPageSubscribe(this.connection, text)
     if (!isCurrent()) return
 
     this.subscribeDelivered = delivered

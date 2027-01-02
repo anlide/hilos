@@ -598,6 +598,26 @@ export function handshakeResponseAck(data: unknown): string | null {
 }
 
 /**
+ * The person a handshake_response frame puts in the tab: their id, or null for a
+ * guest. Undefined when the frame leaves the slot out, which keeps the person.
+ *
+ * Read off the frame for a caller that has to know before any listener does, and
+ * the way {@link sessionUserId} reads the slot after {@link bindSessionScope}.
+ *
+ * @param data The `data` of a handshake_response frame that passed its schema.
+ * @param options Current-user slot override.
+ */
+export function handshakeResponseUserId(
+  data: unknown,
+  options: SessionScopeOptions = {},
+): number | null | undefined {
+  const slot = options.currentUserSlot ?? DEFAULT_CURRENT_USER_SLOT
+  const user = (data as ScopePayloadWire).entities?.[slot]
+
+  return user === undefined ? undefined : readUserId(user)
+}
+
+/**
  * Ingest every handshake response into the session scope, resolving the current
  * user under its slot. Register this before the socket opens so the first
  * response lands.
@@ -783,15 +803,17 @@ export function sessionUserId(
     EntityRef | undefined
   >
 
-  return computedSignal(() => {
-    const ref = currentUserRef.get()
-    if (!ref) {
-      return null
-    }
-    const id = Number(ref.id)
+  return computedSignal(() => readUserId(currentUserRef.get()))
+}
 
-    return Number.isFinite(id) ? id : null
-  })
+/** The id in the current-user slot; null for an empty slot and for an id that is no number. */
+function readUserId(user: object | null | undefined): number | null {
+  if (!user) {
+    return null
+  }
+  const id = Number((user as { id?: unknown }).id)
+
+  return Number.isFinite(id) ? id : null
 }
 
 /** Read only the server vocabulary; unknown or absent values carry no reason. */

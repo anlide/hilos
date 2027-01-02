@@ -875,8 +875,15 @@ On a full `page_response`, `subscription_page_error` or `page_moved` with
 the exact opening on that socket. Opening A again after visiting B takes a
 new number even when the language decision is unchanged. See
 [Translation Decisions On The Wire](../architecture/language-and-region.md#translation-decisions-on-the-wire).
-The browser parses both numbers. Applying the matching translation set
-is a separate step (not in the code yet — HIL-2998).
+In the browser the connection judges the opening and the translation switch
+judges the decision. The connection counts the `page_subscribe` frames it has
+sent on the socket, as the server does, and drops an outcome that names an
+earlier opening; a number above its count becomes the count. Every sender of that
+frame in the SDK goes through `sendPageSubscribe()` of
+[`HilosConnection.ts`](../../../framework/frontend/core/src/connection/HilosConnection.ts),
+which keeps the count. What waits for the rest of its decision, and the order it
+is applied in, are in
+[Another language reaches the screen whole](core-and-connection.md#another-language-reaches-the-screen-whole).
 
 ## Mandatory declared authorization
 

@@ -53,10 +53,12 @@ import { bindAdminAccess } from '../session/adminAccess.js'
 import { bindImpersonation } from '../session/impersonation.js'
 import { bindSignOut } from '../session/signOut.js'
 import { bindBrowserLanguages } from '../language/browserLanguages.js'
+import { bindGroupTranslations } from '../language/groupTranslations.js'
 import { bindLanguageAddressesState } from '../language/languageAddresses.js'
 import { bindLanguageChoiceState } from '../language/languageChoiceState.js'
 import { bindLanguageWindowSession } from '../language/languageWindow.js'
 import { bindTabLanguageState } from '../language/tabLanguageState.js'
+import { bindTranslationSwitch } from '../language/translationSwitch.js'
 import { bindThemeState } from '../theme/themeState.js'
 import { bindTimeZoneState } from '../timeZone/timeZoneState.js'
 import {
@@ -253,10 +255,21 @@ export function bootHilos(config: BootHilosConfig): HilosRouter {
     hilosAvailableLanguages,
     sessionUserId(config.scopes, config.session),
   )
+  // The strings that pages share, for the groups opened through
+  // groupTranslations(). No option: until one is opened nothing is sent.
+  bindGroupTranslations(
+    config.connection,
+    sessionUserId(config.scopes, config.session),
+  )
   const pages = bindPageScope(config.connection, config.scopes, {
     entityTypes: config.pageEntityTypes,
     pageResponseMatchers: config.pageResponseMatchers,
   })
+  // Another language reaches the screen whole: its page and its shared strings
+  // wait for each other. Bound here, after every part it waits for and before the
+  // socket opens. No option: a server that numbers no decisions never makes the
+  // switch wait.
+  bindTranslationSwitch(config.connection, config.scopes, pages, config.session)
   // The page-ready gate (HIL-607): latch the first page answer so a relay route
   // that loads cold — /auth/magic, /auth/callback — can hold its dispatch until
   // the connection can carry one. Bound here, before the socket opens, so the

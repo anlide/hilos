@@ -461,7 +461,7 @@ const BROWSER_TIME_ZONE_PARAM = 'browserTimeZone'
  * rides in that answer and a table's binder registers when its view mounts — which is
  * after the answer that carries its rows (or the refusal of them) has already arrived.
  */
-const PAGE_FRAME_PREFIX = 'subscription_page_'
+export const PAGE_FRAME_PREFIX = 'subscription_page_'
 
 /**
  * Whether a `page_response` is the answer that opened this page's table windows
@@ -504,6 +504,34 @@ export const captureCurrentSocket = Symbol('captureCurrentSocket')
 /** Whether the current socket's welcome lets a page subscribe name its page view. */
 export const pageAnalyticsEnabled = Symbol('pageAnalyticsEnabled')
 
+/** Send a page_subscribe as the next opening of the original connection's socket. */
+export const sendPageOpening = Symbol('sendPageOpening')
+
+/**
+ * Hand one page_subscribe to the socket. Every SDK sender of that frame goes
+ * through here, a repeat for the page already on screen included: the server
+ * counts each one as an opening, and the connection has to keep the same count.
+ *
+ * @param connection The connection to send on; a port that counts no openings only sends.
+ * @param text The page_subscribe frame, already serialized.
+ * @returns Whether the frame was handed to the transport, like {@link HilosConnection.send}.
+ */
+export function sendPageSubscribe(
+  connection: {
+    [sendPageOpening]?: HilosConnection[typeof sendPageOpening]
+    send(text: string): boolean
+  },
+  text: string,
+): boolean {
+  return connection[sendPageOpening]?.(text) ?? connection.send(text)
+}
+
+/** The page opening the current socket is on, for a frame that names none. */
+export const capturePageOpening = Symbol('capturePageOpening')
+
+/** Hand frames held back earlier to the listeners, as one delivery of the original connection. */
+export const deliverHeldFrames = Symbol('deliverHeldFrames')
+
 /** Bind to a page attempt and its responses on the original connection instance. */
 export const bindPageWindowResponses = Symbol('bindPageWindowResponses')
 
@@ -530,6 +558,52 @@ export const pageDeliveryAdmissions = new WeakMap<
     ): (() => boolean) | false
   }
 >()
+
+/** The nodes of a handshake response that wait for the rest of a translation set. */
+export type TranslationNode = 'tabLanguage' | 'languageChoice'
+
+/** The switch of a tab to another language, asked about every parsed frame. */
+export interface TranslationPass {
+  /**
+   * Judge a frame before any listener hears it: deliver it now, hold it back for
+   * {@link deliverHeldFrames}, or drop it.
+   *
+   * @param signal The parsed frame.
+   * @param deliver Hands the frame to its listeners.
+   */
+  frame(signal: ParsedSignal, deliver: () => void): void
+  /**
+   * Take a node of the handshake response being delivered.
+   *
+   * @param node Which node the write applies.
+   * @param write Publishes the node's value.
+   */
+  node(node: TranslationNode, write: () => void): void
+}
+
+/** The translation switch of a connection; one without it delivers as frames arrive. */
+export const translationPasses = new WeakMap<HilosConnection, TranslationPass>()
+
+/**
+ * Publish a language node of a handshake response: at once, or together with the
+ * rest of the translation set its decision began.
+ *
+ * @param connection The connection that delivered the response.
+ * @param node Which node the write applies.
+ * @param write Publishes the node's value.
+ */
+export function applyTranslationNode(
+  connection: HilosConnection,
+  node: TranslationNode,
+  write: () => void,
+): void {
+  const pass = translationPasses.get(connection)
+  if (pass === undefined) {
+    write()
+  } else {
+    pass.node(node, write)
+  }
+}
 
 /** The admission retained by a project frame across live publication and replay. */
 export const admittedPageDeliveries = new WeakMap<
@@ -666,6 +740,12 @@ export class HilosConnection {
   private projectTimeZoneValue: string | undefined
   /** Capability announced by the current socket's welcome. */
   private analyticsEnabled = false
+  /**
+   * The page opening this socket is on, counted the way the server counts it: one
+   * per page_subscribe, from zero on every socket. A numbered page outcome names
+   * the opening it answers, and {@link admitPageOutcome} compares the two.
+   */
+  private pageOpening = 0
   /**
    * Correlation ids of the tracked actions this socket has sent and not seen answered.
    * The transport's own count of what is still on the wire — the reply lifecycle keeps
@@ -960,6 +1040,25 @@ export class HilosConnection {
     }
     return unsubscribe
   }
+
+  // Counted on the original connection, including through a reactive view.
+  readonly [sendPageOpening] = (text: string): boolean => {
+    const sent = this.send(text)
+    if (sent) this.pageOpening += 1
+
+    return sent
+  }
+
+  readonly [capturePageOpening] = (): (() => boolean) => {
+    const opening = this.pageOpening
+
+    return () => opening === this.pageOpening
+  }
+
+  readonly [deliverHeldFrames] = (
+    run: (dispatch: (signal: ParsedSignal) => void) => void,
+  ): void =>
+    this.withinDelivery(() => run((signal) => this.dispatchSignal(signal)))
 
   // A reactive view can proxy both the connection and the frames in its cache.
   // Keep the connection and frame identities used by the delivery admissions.
@@ -1680,6 +1779,7 @@ export class HilosConnection {
   private openSocket(): void {
     const generation = ++this.generation
     this.analyticsEnabled = false
+    this.pageOpening = 0
     const socket = this.webSocketFactory(this.socketUrl())
     this.socket = socket
     socket.addEventListener('open', () => {
@@ -1729,8 +1829,7 @@ export class HilosConnection {
     }
 
     const generation = this.generation
-    this.deliveryDepth += 1
-    try {
+    this.withinDelivery(() => {
       for (const frame of delivery.frames) {
         if (generation !== this.generation) {
           break
@@ -1743,6 +1842,19 @@ export class HilosConnection {
           this.emitter.emit('parseFailure', result.failure)
         }
       }
+    })
+  }
+
+  /**
+   * Run one synchronous delivery. A reconnect waiting for the wire to be quiet
+   * leaves after the outermost delivery, whatever started it.
+   *
+   * @param run Dispatches the delivery's frames.
+   */
+  private withinDelivery(run: () => void): void {
+    this.deliveryDepth += 1
+    try {
+      run()
     } finally {
       this.deliveryDepth -= 1
       if (this.awaitedReplies.size === 0) {
@@ -1761,8 +1873,26 @@ export class HilosConnection {
     return this.analyticsEnabled
   }
 
-  /** Deliver each inner signal through the existing per-signal lifecycle. */
+  /**
+   * Hand a parsed frame to its listeners through the translation switch, which
+   * can hold it back until the tab's new language is complete. An answer to an
+   * earlier opening of the page is no part of that language and goes past the
+   * switch, to be dropped where it always is.
+   */
   private dispatchSignal(signal: ParsedSignal): void {
+    const pass = translationPasses.get(this)
+    if (
+      pass === undefined ||
+      (signal.kind === 'project' && !this.admitPageOutcome(signal))
+    ) {
+      this.deliverSignal(signal)
+      return
+    }
+    pass.frame(signal, () => this.deliverSignal(signal))
+  }
+
+  /** Deliver each inner signal through the existing per-signal lifecycle. */
+  private deliverSignal(signal: ParsedSignal): void {
     const generation = this.generation
     const isCurrentSocket = this[captureCurrentSocket]()
     switch (signal.kind) {
@@ -1881,6 +2011,8 @@ export class HilosConnection {
       return
     }
 
+    if (!this.admitPageOutcome(signal)) return
+
     const binding = pageDeliveryAdmissions.get(this)
     if (signal.type === SIGNAL_TYPE_PAGE_RESPONSE) {
       const attempt = binding?.attempt?.get()
@@ -1934,6 +2066,35 @@ export class HilosConnection {
 
     this.rememberPageFrame(signal)
     this.emitter.emit('projectSignal', signal)
+  }
+
+  /**
+   * Let a page outcome on to the page's owner and listeners, unless it answers an
+   * earlier opening of this socket: the server answers the later opening on its own.
+   *
+   * A number above the count comes from a page_subscribe sent past
+   * {@link sendPageSubscribe}. It becomes the count, so a sender nobody counted
+   * cannot leave the page without its answers. An outcome without a number passes.
+   *
+   * Asked as the outcome arrives and again as it is delivered: another opening can
+   * be sent while the translation switch holds it.
+   *
+   * @param signal The outcome, or any other project signal, which passes.
+   */
+  private admitPageOutcome(signal: ProjectSignal): boolean {
+    if (
+      signal.type !== SIGNAL_TYPE_PAGE_RESPONSE &&
+      signal.type !== SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR &&
+      signal.type !== SIGNAL_TYPE_PAGE_MOVED
+    )
+      return true
+    const { translationOpening } = signal.data as
+      PageResponseWire | PageSubscriptionError | PageMoved
+    if (translationOpening === undefined) return true
+    if (translationOpening < this.pageOpening) return false
+    this.pageOpening = translationOpening
+
+    return true
   }
 
   /**

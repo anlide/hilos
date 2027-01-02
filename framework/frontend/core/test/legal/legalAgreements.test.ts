@@ -20,6 +20,7 @@ import {
   clause,
   first,
   legalContext,
+  openedPageWorld,
   privacyAgreement,
   state,
   texts,
@@ -264,6 +265,48 @@ it('refreshes the matched agreement state and text when another tab accepts a di
   world.emit(next)
   expect(world.frames).toHaveLength(1)
   stop()
+})
+
+it('takes the answer to its repeat, not a late one to the opening before it, and leaves the next page its answer', () => {
+  const page = 'hilos_profile_agreements'
+  const world = openedPageWorld(page)
+  world.answer(page, 1, { legalAgreements: state, legalAgreementTexts: texts })
+  const store = createHilosLegalAgreementsStore(world.context)
+  const stop = store.start()
+  const next = { documents: [{ ...agreement, held: agreement.current }] }
+  const nextTexts = {
+    documents: [
+      {
+        ...texts.documents[0]!,
+        held: [{ ...clause, text: 'The newly accepted text' }],
+      },
+    ],
+  }
+  try {
+    world.group(next)
+    expect(world.frames()).toHaveLength(2)
+    world.answer(page, 1, {
+      legalAgreements: state,
+      legalAgreementTexts: { documents: [] },
+    })
+    expect(store.texts.get()).toEqual(texts)
+    world.answer(page, 2, {
+      legalAgreements: next,
+      legalAgreementTexts: nextTexts,
+    })
+    expect(store.state.get()).toEqual(next)
+    expect(store.texts.get()).toEqual(nextTexts)
+
+    world.pages.subscribe('hilos_profile')
+    expect(world.frames()).toHaveLength(3)
+    world.answer('hilos_profile', 3, { greeting: 'Ada' })
+    expect(world.context.scopes.page()?.data.signal('greeting').get()).toBe(
+      'Ada',
+    )
+  } finally {
+    stop()
+    world.context.connection.close()
+  }
 })
 
 it('asks for the texts of the page on screen as a repeat of its opening, also after the page scope is replaced', () => {

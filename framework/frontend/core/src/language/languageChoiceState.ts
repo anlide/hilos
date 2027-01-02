@@ -13,6 +13,7 @@ import {
   type ActionLifecycle,
 } from '../connection/actionLifecycle.js'
 import {
+  applyTranslationNode,
   isProjectSignalFromCurrentSocket,
   type HilosConnection,
 } from '../connection/HilosConnection.js'
@@ -204,10 +205,11 @@ function refusedAsDisconnected(action: string): ActionHandle {
 
 /**
  * Bind the tab's language choice before the socket opens. The tab knows no
- * choice until its connection's first response; every later response from the
- * current socket replaces it. A second bind releases the first; the returned
- * release is idempotent, cannot undo a newer binding, and leaves the last
- * choice readable until the next bind.
+ * choice until its connection's first response; a later response from the
+ * current socket replaces it, in one step with the tab's language, so no screen
+ * marks a choice beside the language it has not replaced yet. A second bind
+ * releases the first; the returned release is idempotent, cannot undo a newer
+ * binding, and leaves the last choice readable until the next bind.
  *
  * @param connection The application's one connection.
  * @param actions The application's one action reply lifecycle.
@@ -230,7 +232,10 @@ export function bindLanguageChoiceState(
     }
     const response = handshakeLanguageChoiceSchema.safeParse(signal.data)
     if (response.success) {
-      publish(response.data.data.languageChoice)
+      const { languageChoice } = response.data.data
+      applyTranslationNode(connection, 'languageChoice', () =>
+        publish(languageChoice),
+      )
     }
   })
 

@@ -1,23 +1,7 @@
 import { z } from 'zod'
-import {
-  isProjectSignalFromCurrentSocket,
-  type HilosConnection,
-} from '../connection/HilosConnection.js'
-import {
-  SIGNAL_HANDSHAKE_RESPONSE,
-  SIGNAL_TYPE_GROUP_RESPONSE,
-  SIGNAL_TYPE_GROUP_SUBSCRIPTION_ERROR,
-} from '../protocol/constants.js'
-import {
-  type GroupResponse,
-  type GroupSubscriptionError,
-} from '../protocol/groupError.js'
-import {
-  createSignal,
-  subscribeSignal,
-  type ReadonlySignal,
-} from '../state/signal.js'
-import { handshakeTabLanguageSchema } from './tabLanguageState.js'
+import { type HilosConnection } from '../connection/HilosConnection.js'
+import { createSignal, type ReadonlySignal } from '../state/signal.js'
+import { translatedGroupsOf } from './translatedGroups.js'
 
 /** The singleton group carrying the languages available to every tab. */
 export const LANGUAGES_GROUP = 'hilos_languages'
@@ -78,8 +62,8 @@ export const hilosAvailableLanguages = createHilosAvailableLanguagesStore()
 /**
  * Follow the languages group for guests and signed-in users. Register before
  * opening the socket so the join can follow the current socket's handshake
- * response naming a tab language. Changing the person drops the connection's
- * groups (HIL-1284), so rejoin and keep the list until a fresh one arrives.
+ * response naming a tab language. The list stays readable until a fresh one
+ * arrives, through a change of person, a lost socket and a refusal alike.
  *
  * @param connection The application's Hilos connection.
  * @param store The list to feed, usually {@link hilosAvailableLanguages}.
@@ -90,92 +74,26 @@ export function bindAvailableLanguagesScope(
   store: HilosAvailableLanguagesStore,
   userId: ReadonlySignal<number | null>,
 ): void {
-  let hasCurrentLanguageAnswer: (() => boolean) | null = null
-  let joined = false
-
-  function maybeJoin(): void {
-    if (
-      connection.state === 'connected' &&
-      hasCurrentLanguageAnswer?.() &&
-      !joined
-    ) {
-      joined = connection.subscribeToGroup(LANGUAGES_GROUP)
-    }
-  }
-
-  function ingestJoinAnswer(answer: GroupResponse): void {
-    if (!joined || answer.group !== LANGUAGES_GROUP) {
-      return
-    }
-    const snapshot = availableLanguagesSchema.safeParse(answer.payload)
-    if (!snapshot.success) {
-      console.warn(
-        '[hilos] languages group answered with an unreadable snapshot',
-        snapshot.error,
-      )
-      return
-    }
-    store.ingest(snapshot.data.languages)
-  }
-
-  function reportRefusal(refusal: GroupSubscriptionError): void {
-    if (refusal.group !== LANGUAGES_GROUP) {
-      return
-    }
-    // The next handshake, identity change, or admission can try again.
-    joined = false
-    console.warn(
-      `[hilos] languages group join refused: ${refusal.errorCode} - ${refusal.message}`,
-    )
-  }
-
-  connection.on('projectSignal', (signal) => {
-    switch (signal.type) {
-      case SIGNAL_HANDSHAKE_RESPONSE: {
-        if (!isProjectSignalFromCurrentSocket(signal)) break
-        const answer = handshakeTabLanguageSchema.safeParse(signal.data)
-        // A malformed node leaves the tab's last answer in place. The check
-        // still follows this frame so an identity update cannot join ahead of
-        // the next handshake, which might name no language.
-        const languageKnown = answer.success
-          ? answer.data.data.tabLanguage !== null
-          : hasCurrentLanguageAnswer !== null
-        hasCurrentLanguageAnswer = languageKnown
-          ? () => isProjectSignalFromCurrentSocket(signal)
-          : null
-        maybeJoin()
-        break
-      }
-      case SIGNAL_TYPE_GROUP_RESPONSE:
-        ingestJoinAnswer(signal.data as GroupResponse)
-        break
-      case SIGNAL_TYPE_GROUP_SUBSCRIPTION_ERROR:
-        reportRefusal(signal.data as GroupSubscriptionError)
-        break
-      case SIGNAL_LANGUAGES_STATE:
-        store.ingest(
-          (signal.data as z.infer<typeof availableLanguagesSchema>).languages,
+  translatedGroupsOf(connection, userId).open({
+    name: LANGUAGES_GROUP,
+    label: 'languages',
+    accept(payload) {
+      const snapshot = availableLanguagesSchema.safeParse(payload)
+      if (!snapshot.success) {
+        console.warn(
+          '[hilos] languages group answered with an unreadable snapshot',
+          snapshot.error,
         )
-        break
-    }
+        return
+      }
+      store.ingest(snapshot.data.languages)
+    },
   })
-
-  connection.on('state', (state) => {
-    if (state !== 'connected') {
-      joined = false
-      hasCurrentLanguageAnswer = null
+  connection.on('projectSignal', (signal) => {
+    if (signal.type === SIGNAL_LANGUAGES_STATE) {
+      store.ingest(
+        (signal.data as z.infer<typeof availableLanguagesSchema>).languages,
+      )
     }
-  })
-  // After a freeze the database may have changed. Joining fetches a fresh list.
-  connection.on('protectedMode', (status) => {
-    if (status.active) {
-      joined = false
-      return
-    }
-    maybeJoin()
-  })
-  subscribeSignal(userId, () => {
-    joined = false
-    maybeJoin()
   })
 }

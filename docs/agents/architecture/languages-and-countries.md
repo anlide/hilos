@@ -311,7 +311,7 @@ What a switched-off language, locale or country hides from people is in
 [What Is Available](language-and-region.md#what-is-available). The live list
 every tab holds omits switched-off languages, switched-off locales, and locales
 of switched-off countries. Every switch of a language, a locale or a country
-reaches open tabs at once — see
+reaches open tabs without a reload — see
 [Switching Off](language-and-region.md#switching-off).
 
 ## The Lock On An Edited Name

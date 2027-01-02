@@ -24,7 +24,10 @@ import {
  * The group-join answer (PHP `GroupResponseSignalData`): the FULL group name the
  * connection joined — which for a group the server addresses itself is not the
  * name the client sent — plus whatever that group answers with. The payload key
- * is absent when the group carries no content, which is a legitimate outcome.
+ * is absent when the group carries no content, which is a legitimate outcome. The
+ * answer of a translated group also carries the number of the language decision it
+ * was written for, when there is one, and language/translationSwitch.ts judges that
+ * number before any binder hears the frame.
  */
 export const groupResponseSchema = z.looseObject({
   group: z.string().min(1),
@@ -37,7 +40,9 @@ export type GroupResponse = z.infer<typeof groupResponseSchema>
 /**
  * An early refusal echoes the requested group name. A failure while building
  * or refreshing an accepted translated group also carries the decision number
- * when known. Its requested name is already the full membership name.
+ * when known. Its requested name is already the full membership name. The browser
+ * reads a numbered refusal as the loss of that decision's content alone, with the
+ * join standing, and one without a number as no join (language/translatedGroups.ts).
  */
 export const groupSubscriptionErrorSchema = z.looseObject({
   group: z.string().min(1),

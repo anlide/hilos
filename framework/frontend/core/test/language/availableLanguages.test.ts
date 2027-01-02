@@ -104,16 +104,43 @@ const tabEnglish: HilosTabLanguage = {
   formats: HILOS_DEFAULT_READER_FORMATS,
 }
 
+const tabUkrainian: HilosTabLanguage = {
+  ...tabEnglish,
+  languageId: ukrainian.id,
+  languageCode: ukrainian.code,
+}
+
 function answerSession(
   socket: TestSocket,
   userId: number | null = null,
   tabLanguage: HilosTabLanguage | null = tabEnglish,
+  translationRevision?: number,
 ): void {
   socket.message(SIGNAL_HANDSHAKE_RESPONSE, {
     entities: { currentUser: userId === null ? null : { id: userId } },
-    data: { accessLossReason: null, tabLanguage },
+    data: { accessLossReason: null, tabLanguage, translationRevision },
   })
 }
+
+function answerLanguages(
+  socket: TestSocket,
+  languages: readonly unknown[],
+  translationRevision?: number,
+): void {
+  socket.message(SIGNAL_TYPE_GROUP_RESPONSE, {
+    group: LANGUAGES_GROUP,
+    translationRevision,
+    payload: { languages },
+  })
+}
+
+const frozen = {
+  active: true,
+  operation: 'restore',
+  title: 'Restoring a backup',
+  message: 'Back shortly.',
+}
+const released = { active: false, acceptsPass: true }
 
 describe('available languages', () => {
   let closeConnection: () => void
@@ -128,7 +155,7 @@ describe('available languages', () => {
     vi.useRealTimers()
   })
 
-  function boot() {
+  function boot(sessionFirst = true) {
     const socket = new TestSocket()
     const nextSocket = new TestSocket()
     const { connection } = createHilosConnection({
@@ -139,7 +166,7 @@ describe('available languages', () => {
         .mockReturnValueOnce(nextSocket),
     })
     const scopes = new ScopeManager()
-    bindSessionScope(connection, scopes)
+    if (sessionFirst) bindSessionScope(connection, scopes)
     const releaseTab = bindTabLanguageState(connection)
     closeConnection = () => {
       releaseTab()
@@ -147,6 +174,7 @@ describe('available languages', () => {
     }
     const store = createHilosAvailableLanguagesStore()
     bindAvailableLanguagesScope(connection, store, sessionUserId(scopes))
+    if (!sessionFirst) bindSessionScope(connection, scopes)
     connection.connect()
 
     return { connection, socket, nextSocket, store }
@@ -287,6 +315,21 @@ describe('available languages', () => {
     expect(nextSocket.joins()).toEqual([join])
   })
 
+  it('does not carry a named language over to a new socket whose answer is unreadable', () => {
+    const { socket, nextSocket } = joinAsGuest()
+    socket.drop()
+    vi.runOnlyPendingTimers()
+    nextSocket.open()
+    nextSocket.message(SIGNAL_HANDSHAKE_RESPONSE, {
+      entities: { currentUser: null },
+      data: { accessLossReason: null },
+    })
+    expect(nextSocket.joins()).toEqual([])
+
+    answerSession(nextSocket)
+    expect(nextSocket.joins()).toEqual([join])
+  })
+
   it('waits for a tab language when the default language has no row yet', () => {
     const { socket } = boot()
     socket.open()
@@ -359,6 +402,155 @@ describe('available languages', () => {
     expect(socket.joins()).toEqual([join])
 
     answerSession(socket)
+    expect(socket.joins()).toEqual([join, join])
+  })
+
+  it('takes a later answer after a refusal numbered by a decision, and joins again on the next handshake', () => {
+    const { socket, store } = joinAsGuest()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    answerLanguages(socket, [english])
+
+    socket.message(SIGNAL_TYPE_GROUP_SUBSCRIPTION_ERROR, {
+      group: LANGUAGES_GROUP,
+      translationRevision: 2,
+      httpCode: 500,
+      errorCode: 'internal_error',
+      message: 'Internal error during group subscription',
+    })
+    expect(warn).toHaveBeenCalledWith(
+      '[hilos] languages group has no content for decision 2: internal_error - Internal error during group subscription',
+    )
+    expect(store.languages.get()).toEqual([english])
+
+    answerLanguages(socket, [ukrainian])
+    expect(store.languages.get()).toEqual([ukrainian])
+    expect(socket.joins()).toEqual([join])
+
+    answerSession(socket)
+    expect(socket.joins()).toEqual([join, join])
+  })
+
+  it('drops a later answer after a refusal without a number until it has joined again', () => {
+    const { socket, store } = joinAsGuest()
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    answerLanguages(socket, [english])
+
+    socket.message(SIGNAL_TYPE_GROUP_SUBSCRIPTION_ERROR, {
+      group: LANGUAGES_GROUP,
+      httpCode: 403,
+      errorCode: 'group_forbidden',
+      message: 'The group is closed.',
+    })
+    answerLanguages(socket, [ukrainian])
+    expect(store.languages.get()).toEqual([english])
+
+    answerSession(socket)
+    answerLanguages(socket, [polish])
+    expect(store.languages.get()).toEqual([polish])
+  })
+
+  it('drops an answer to the join of a person, a socket or a freeze left behind', () => {
+    const { socket, nextSocket, store } = joinAsGuest()
+    answerLanguages(socket, [english])
+
+    // No language is named, so nothing has joined for the new person yet.
+    answerSession(socket, 42, null)
+    answerLanguages(socket, [ukrainian])
+    expect(store.languages.get()).toEqual([english])
+
+    answerSession(socket, 42)
+    answerLanguages(socket, [polish])
+    expect(store.languages.get()).toEqual([polish])
+
+    socket.message(SIGNAL_TYPE_PROTECTED_MODE, frozen)
+    answerLanguages(socket, [ukrainian])
+    expect(store.languages.get()).toEqual([polish])
+
+    socket.message(SIGNAL_TYPE_PROTECTED_MODE, released)
+    answerLanguages(socket, [english])
+    expect(store.languages.get()).toEqual([english])
+
+    socket.drop()
+    vi.runOnlyPendingTimers()
+    nextSocket.open()
+    answerLanguages(nextSocket, [ukrainian])
+    expect(store.languages.get()).toEqual([english])
+  })
+
+  it('joins again once under a new number over the same language and region', () => {
+    const { socket } = boot()
+    socket.open()
+    answerSession(socket, 42, tabEnglish, 1)
+    answerSession(socket, 42, tabEnglish, 1)
+    expect(socket.joins()).toEqual([join])
+
+    answerSession(socket, 42, tabEnglish, 2)
+    expect(socket.joins()).toEqual([join, join])
+
+    answerSession(socket, 42, tabEnglish, 2)
+    expect(socket.joins()).toEqual([join, join])
+  })
+
+  it('compares a number with the last numbered decision of the same socket', () => {
+    const { socket, nextSocket } = boot()
+    socket.open()
+    answerSession(socket, null, tabEnglish, 1)
+    // A failed read names no language and carries no number.
+    answerSession(socket, null, null)
+    expect(socket.joins()).toEqual([join])
+
+    answerSession(socket, null, tabEnglish, 2)
+    expect(socket.joins()).toEqual([join, join])
+
+    socket.drop()
+    vi.runOnlyPendingTimers()
+    nextSocket.open()
+    answerSession(nextSocket)
+    answerSession(nextSocket, null, tabEnglish, 1)
+    expect(nextSocket.joins()).toEqual([join])
+  })
+
+  it('keeps its join under a new number that brings another language or region', () => {
+    const { socket, store } = boot()
+    socket.open()
+    answerSession(socket, null, tabEnglish, 1)
+    answerSession(socket, null, tabUkrainian, 2)
+    answerSession(socket, null, { ...tabUkrainian, localeId: 2 }, 3)
+    expect(socket.joins()).toEqual([join])
+
+    answerLanguages(socket, [ukrainian], 3)
+    expect(store.languages.get()).toEqual([ukrainian])
+  })
+
+  it.each([
+    { order: 'before', sessionFirst: true },
+    { order: 'after', sessionFirst: false },
+  ])(
+    'joins once for a person and a number of one response when the session is bound $order the list',
+    ({ sessionFirst }) => {
+      const { socket } = boot(sessionFirst)
+      socket.open()
+      answerSession(socket, 42, tabEnglish, 1)
+      expect(socket.joins()).toEqual([join])
+
+      answerSession(socket, 43, tabEnglish, 2)
+      expect(socket.joins()).toEqual([join, join])
+
+      answerSession(socket, null, tabUkrainian, 3)
+      expect(socket.joins()).toEqual([join, join, join])
+    },
+  )
+
+  it('joins once when the person changed while protected mode held the connection', () => {
+    const { socket } = joinAsGuest()
+    socket.message(SIGNAL_TYPE_PROTECTED_MODE, frozen)
+    answerSession(socket, 42, tabEnglish, 2)
+    expect(socket.joins()).toEqual([join])
+
+    socket.message(SIGNAL_TYPE_PROTECTED_MODE, released)
+    expect(socket.joins()).toEqual([join, join])
+
+    answerSession(socket, 42, tabEnglish, 2)
     expect(socket.joins()).toEqual([join, join])
   })
 

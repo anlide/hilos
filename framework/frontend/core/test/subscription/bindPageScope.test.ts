@@ -17,6 +17,7 @@ import {
   SIGNAL_TYPE_PAGE_SUBSCRIBE,
   SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR,
   SIGNAL_TYPE_PAGE_UNSUBSCRIBE,
+  SIGNAL_TYPE_PROTECTED_MODE,
 } from '../../src/protocol/constants.js'
 import { PAGE_ERROR_NOT_FOUND } from '../../src/protocol/pageError.js'
 import { parseSignal } from '../../src/protocol/parseSignal.js'
@@ -36,6 +37,7 @@ import { subscribeSignal } from '../../src/state/signal.js'
 import { type TableRow } from '../../src/state/TableRowsStore.js'
 import { TableViewportController } from '../../src/table/TableViewportController.js'
 import { type TableGeometryCaptureRequest } from '../../src/table/tableViewportGeometry.js'
+import { Socket } from '../status/fixtures.js'
 import {
   readWireContract,
   type WireContractCase,
@@ -50,6 +52,26 @@ function pageOutcome(sample: WireContractCase, type: string) {
   expect(parsed.signal.data).toEqual(sample.frame['data'])
 
   return parsed.signal.data
+}
+
+/** The real connection over scripted sockets: it is the connection that counts page openings. */
+function socketConnection() {
+  const sockets: Socket[] = []
+  const connection = new HilosConnection({
+    url: 'ws://test/ws',
+    projectSchemas: PAGE_SIGNAL_SCHEMAS,
+    random: () => 0,
+    webSocketFactory: () => {
+      const socket = new Socket()
+      sockets.push(socket)
+
+      return socket
+    },
+  })
+  connection.connect()
+  sockets[0]!.emit('open')
+
+  return { connection, sockets }
 }
 
 /**
@@ -346,6 +368,154 @@ describe('bindPageScope', () => {
           expect(schema.safeParse(frame).success).toBe(false)
         }
       }
+    }
+  })
+
+  it('delivers and keeps no outcome of an earlier opening of the same page, and takes a later number as its own', () => {
+    const { connection, sockets } = socketConnection()
+    const socket = sockets[0]!
+    const scopes = new ScopeManager()
+    const pages = bindPageScope(connection, scopes)
+    const moved = vi.fn()
+    pages.onPageMoved(moved)
+    const heard: string[] = []
+    connection.on('projectSignal', (signal) => heard.push(signal.type))
+    const keptForLateListener = (): string[] => {
+      const kept: string[] = []
+      connection.on('projectSignal', (signal) => kept.push(signal.type))()
+
+      return kept
+    }
+    const answer = (translationOpening: number, name: string): void =>
+      socket.push(SIGNAL_TYPE_PAGE_RESPONSE, {
+        page: 'product',
+        translationRevision: 1,
+        translationOpening,
+        payload: {
+          data: { name },
+          refusedWindows: { offers: { errorCode: 'internal_error' } },
+        },
+      })
+    const outcomes = (translationOpening: number): void => {
+      socket.push(SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR, {
+        page: 'product',
+        translationRevision: 1,
+        translationOpening,
+        httpCode: 404,
+        errorCode: PAGE_ERROR_NOT_FOUND,
+        title: 'Not found',
+        message: 'No such product',
+      })
+      answer(translationOpening, 'Mug')
+      socket.push(SIGNAL_TYPE_PAGE_MOVED, {
+        page: 'product',
+        translationRevision: 1,
+        translationOpening,
+        params: {},
+        targetPage: 'shop',
+        targetParams: {},
+      })
+    }
+    const name = (): unknown => scopes.page()?.data.signal('name').get()
+
+    try {
+      pages.releaseOnSession()
+      pages.subscribe('product')
+      pages.subscribe('product')
+      expect(socket.send).toHaveBeenCalledTimes(2)
+
+      outcomes(1)
+      expect(heard).toEqual([])
+      expect(keptForLateListener()).toEqual([])
+      expect(pages.pageLoading.get()).toBe(true)
+      expect(pages.pageError.get()).toBeNull()
+      expect(moved).not.toHaveBeenCalled()
+
+      outcomes(2)
+      expect(heard).toEqual([
+        SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR,
+        SIGNAL_TYPE_PAGE_RESPONSE,
+        SIGNAL_TYPE_PAGE_MOVED,
+      ])
+      expect(keptForLateListener()).toEqual([SIGNAL_TYPE_PAGE_RESPONSE])
+      expect(pages.pageLoading.get()).toBe(false)
+      expect(name()).toBe('Mug')
+      expect(moved).toHaveBeenCalledTimes(1)
+
+      // The server counts a subscribe this tab sent past the count as well.
+      connection.send(
+        JSON.stringify({
+          type: SIGNAL_TYPE_PAGE_SUBSCRIBE,
+          page: 'product',
+          params: {},
+        }),
+      )
+      answer(3, 'Jug')
+      expect(name()).toBe('Jug')
+      answer(2, 'Mug')
+      expect(name()).toBe('Jug')
+      socket.push(SIGNAL_TYPE_PAGE_RESPONSE, {
+        page: 'product',
+        payload: { data: { name: 'Cup' } },
+      })
+      expect(name()).toBe('Cup')
+    } finally {
+      connection.close()
+    }
+  })
+
+  it('counts openings across a replaced page subscription, skips a subscribe that was not sent, and starts again on a new socket', () => {
+    vi.useFakeTimers()
+    const { connection, sockets } = socketConnection()
+    const scopes = new ScopeManager()
+    const answer = (
+      socket: Socket,
+      translationOpening: number,
+      name: string,
+    ): void =>
+      socket.push(SIGNAL_TYPE_PAGE_RESPONSE, {
+        page: 'product',
+        translationRevision: 1,
+        translationOpening,
+        payload: { data: { name } },
+      })
+    const name = (): unknown => scopes.page()?.data.signal('name').get()
+
+    try {
+      const replaced = bindPageScope(connection, scopes)
+      replaced.releaseOnSession()
+      replaced.subscribe('product')
+      const pages = bindPageScope(connection, scopes)
+      pages.releaseOnSession()
+      pages.subscribe('product')
+      const first = sockets[0]!
+      expect(first.send).toHaveBeenCalledTimes(2)
+      answer(first, 1, 'Mug')
+      expect(name()).toBeUndefined()
+      answer(first, 2, 'Jug')
+      expect(name()).toBe('Jug')
+
+      first.push(SIGNAL_TYPE_PROTECTED_MODE, { active: true })
+      pages.subscribe('product')
+      expect(first.send).toHaveBeenCalledTimes(2)
+      first.push(SIGNAL_TYPE_PROTECTED_MODE, { active: false })
+      expect(first.send).toHaveBeenCalledTimes(3)
+      answer(first, 2, 'Jug')
+      expect(name()).toBeUndefined()
+      answer(first, 3, 'Cup')
+      expect(name()).toBe('Cup')
+
+      first.emit('close')
+      vi.runOnlyPendingTimers()
+      const second = sockets[1]!
+      second.emit('open')
+      pages.releaseOnSession()
+      expect(second.send).toHaveBeenCalledTimes(1)
+      answer(second, 1, 'Bowl')
+      expect(name()).toBe('Bowl')
+    } finally {
+      connection.close()
+      vi.useRealTimers()
     }
   })
 

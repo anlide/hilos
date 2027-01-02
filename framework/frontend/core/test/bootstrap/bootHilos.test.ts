@@ -12,10 +12,16 @@ import {
   type WebSocketLike,
 } from '../../src/connection/HilosConnection.js'
 import { HILOS_DEFAULT_READER_FORMATS } from '../../src/format/readerDisplay.js'
+import {
+  hilosAvailableLanguages,
+  LANGUAGES_GROUP,
+} from '../../src/language/availableLanguages.js'
+import { groupTranslations } from '../../src/language/groupTranslations.js'
 import { hilosTabLanguage } from '../../src/language/tabLanguageState.js'
 import { UPLOAD_ACTION_INIT } from '../../src/uploads/uploadProtocol.js'
 import {
   SIGNAL_HANDSHAKE_RESPONSE,
+  SIGNAL_TYPE_GROUP_RESPONSE,
   SIGNAL_TYPE_GROUP_SUBSCRIBE,
   SIGNAL_TYPE_HANDSHAKE,
   SIGNAL_TYPE_PAGE_MOVED,
@@ -4235,7 +4241,7 @@ describe('bootHilos', () => {
     expect(hilosImpersonation.get()).toBeNull()
   })
 
-  it('joins the languages group after the current handshake names a tab language', () => {
+  it('joins the languages group and an opened strings group after the current handshake names a tab language', () => {
     const socket = scriptedSocket()
     const { connection, actions } = createHilosConnection({
       url: 'ws://test/ws',
@@ -4285,6 +4291,168 @@ describe('bootHilos', () => {
       expect(joins()).toEqual([
         { type: SIGNAL_TYPE_GROUP_SUBSCRIBE, group: 'hilos_languages' },
       ])
+
+      groupTranslations('boot')
+      expect(joins()).toEqual([
+        { type: SIGNAL_TYPE_GROUP_SUBSCRIBE, group: 'hilos_languages' },
+        { type: SIGNAL_TYPE_GROUP_SUBSCRIBE, group: 'hilos_strings:boot' },
+      ])
+    } finally {
+      router.stop()
+      connection.close()
+    }
+  })
+
+  it('binds the translation switch so another language reaches the screen whole', () => {
+    vi.useFakeTimers()
+    const attributes = new Map<string, string>()
+    vi.stubGlobal('document', {
+      documentElement: {
+        setAttribute: (key: string, value: string) =>
+          attributes.set(key, value),
+      },
+    })
+    const socket = scriptedSocket()
+    const { connection, actions } = createHilosConnection({
+      url: 'ws://test/ws',
+      webSocketFactory: () => socket.socket,
+    })
+    const router = bootHilos({
+      connection,
+      actions,
+      scopes: new ScopeManager(),
+      viewLayer: 'vue',
+      router: createAppPageRouter({ main: { path: '/', admin: false } }),
+      navigationEnvironment: fakeNavigation('/'),
+    })
+    const shared = groupTranslations('boot')
+    const english = {
+      id: 1,
+      code: 'en',
+      rtl: false,
+      title: 'Catalog',
+      word: 'Sign out',
+      country: 'Israel',
+    }
+    const hebrew = {
+      id: 2,
+      code: 'he',
+      rtl: true,
+      title: 'קטלוג',
+      word: 'יציאה',
+      country: 'ישראל',
+    }
+    type Tongue = typeof english
+    const session = (translationRevision: number, tongue: Tongue) =>
+      socket.message({
+        type: SIGNAL_HANDSHAKE_RESPONSE,
+        data: {
+          entities: { currentUser: null },
+          data: {
+            accessLossReason: null,
+            tabLanguage: {
+              languageId: tongue.id,
+              languageCode: tongue.code,
+              rtl: tongue.rtl,
+              localeId: null,
+              localeCode: null,
+              formats: HILOS_DEFAULT_READER_FORMATS,
+            },
+            translationRevision,
+          },
+        },
+      })
+    const page = (translationRevision: number, tongue: Tongue) =>
+      socket.message({
+        type: SIGNAL_TYPE_PAGE_RESPONSE,
+        data: {
+          page: 'main',
+          translationRevision,
+          translationOpening: 1,
+          payload: { data: { pageLabel: tongue.title } },
+        },
+      })
+    const strings = (translationRevision: number, tongue: Tongue) =>
+      socket.message({
+        type: SIGNAL_TYPE_GROUP_RESPONSE,
+        data: {
+          group: 'hilos_strings:boot',
+          translationRevision,
+          payload: {
+            strings: [
+              {
+                key: 'sign_out',
+                tag: tongue.code,
+                params: [],
+                number: null,
+                text: tongue.word,
+              },
+            ],
+          },
+        },
+      })
+    const languages = (translationRevision: number, tongue: Tongue) =>
+      socket.message({
+        type: SIGNAL_TYPE_GROUP_RESPONSE,
+        data: {
+          group: LANGUAGES_GROUP,
+          translationRevision,
+          payload: {
+            languages: [
+              {
+                id: 2,
+                code: 'he',
+                nativeName: 'עברית',
+                locales: [
+                  {
+                    id: 21,
+                    code: 'he-IL',
+                    countryCode: 'il',
+                    countryName: tongue.country,
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      })
+    const screen = () => ({
+      language: hilosTabLanguage.get()?.languageCode,
+      lang: attributes.get('lang'),
+      dir: attributes.get('dir'),
+      title: router.currentTitle.get(),
+      word: shared.string('sign_out'),
+      country:
+        hilosAvailableLanguages.languages.get()?.[0]?.locales[0]?.countryName,
+    })
+    const inEnglish = {
+      language: 'en',
+      lang: 'en',
+      dir: 'ltr',
+      title: 'Catalog',
+      word: 'Sign out',
+      country: 'Israel',
+    }
+
+    try {
+      socket.open()
+      socket.message({ type: SIGNAL_TYPE_HANDSHAKE, data: { build: 'test' } })
+      for (const part of [session, page, strings, languages]) part(1, english)
+      expect(screen()).toEqual(inEnglish)
+
+      for (const part of [session, page, strings]) {
+        part(2, hebrew)
+        expect(screen()).toEqual(inEnglish)
+      }
+      languages(2, hebrew)
+      expect(screen()).toEqual({
+        language: 'he',
+        lang: 'he',
+        dir: 'rtl',
+        title: 'קטלוג',
+        word: 'יציאה',
+        country: 'ישראל',
+      })
     } finally {
       router.stop()
       connection.close()

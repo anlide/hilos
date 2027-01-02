@@ -25,7 +25,7 @@ document.
 
 | Working on... | Read |
 |---|---|
-| connection / authentication / authorization state, the authoritative-backend rule, per-datum loading and placeholder state, disconnect and stale-data UX, the protected-mode exception to no-refresh | [core-and-connection.md](core-and-connection.md) |
+| connection / authentication / authorization state, the authoritative-backend rule, per-datum loading and placeholder state, disconnect and stale-data UX, the one step that brings another language to the screen, the protected-mode exception to no-refresh | [core-and-connection.md](core-and-connection.md) |
 | the handshake and cookie auth, the server-side session store, signals / actions / subscribe, discriminated-union parsing, requestId correlation, backend-authored refusal words and safe exception messages, build-version forced refresh | [wire-protocol.md](wire-protocol.md) |
 | the entity store, the four scopes (page / session / user / group), the normalizer boundary, entity references, the rowKey / sourceKey / entityType keys | [data-model.md](data-model.md) |
 | tables: viewport subscriptions, the live-change taxonomy and Apply, sort-key window deltas, selection and bulk actions, progress bars, custom filters, search-as-filter, departed-record geometry, shared text-height declarations, and Vue/React/Angular text/parts reading | [table-subscription.md](table-subscription.md) |
@@ -61,7 +61,8 @@ before editing.
   catalog referenced by every topic document.
 - [core-and-connection.md](core-and-connection.md) — the no-refresh SPA model: three orthogonal state
   machines (connection / authentication / authorization), the per-datum state
-  machine, the authoritative-backend / no-optimistic-update rule, and the one
+  machine, the authoritative-backend / no-optimistic-update rule, the
+  translation set that brings another language to the screen whole, and the one
   exception to no-refresh — the node frozen for a destructive operation, which
   admits the browser session that started it and reloads everybody on the way out.
 - [wire-protocol.md](wire-protocol.md) — the handshake as the authorization step, the cookie-only

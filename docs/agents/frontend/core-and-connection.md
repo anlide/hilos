@@ -220,6 +220,112 @@ the backend re-sends the frame on the new subscribe and blanking the screen on
 every socket tremor is worse than slightly stale content. See
 [wire-protocol.md](wire-protocol.md) for what a frame under that name must carry.
 
+## Another language reaches the screen whole
+
+The server tells a tab another language in parts: the `handshake_response`
+names it, the open page answers again in full, and so does every joined group
+of translated content, which is `hilos_languages` and each opened
+`hilos_strings:<key>`. The parts carry the number of the decision they belong
+to ([Translation Decisions On The Wire](../architecture/language-and-region.md#translation-decisions-on-the-wire))
+and come in any order. The parts of one decision are its **translation set**.
+Until the set is complete the screen keeps the previous language; then all of it
+is applied in one synchronous step, and the browser paints nothing in between.
+`bootHilos` binds this with `bindTranslationSwitch()` of
+[`translationSwitch.ts`](../../../framework/frontend/core/src/language/translationSwitch.ts);
+a connection without the switch hands every frame on as it arrives.
+
+**What completes a set** is judged by what is open now, after every frame and
+whenever the page scope changes:
+
+- the `handshake_response` of the decision. A part that comes ahead of it begins
+  the set and waits for it;
+- the full answer of the open page to its latest opening. After a move to
+  another page that page is waited for, and the one left is not. No page is
+  waited for where none is open, where the page stands on a refusal, and while
+  protected mode holds the connection;
+- an answer or a numbered refusal for every translated group the tab has joined,
+  one opened meanwhile included. A refusal without a number means the tab is not
+  in the group, and protected mode ends every join, so neither is waited for, and
+  a `group_response` that was waiting for such a group is not applied.
+
+**Nothing waits where there is nothing to mix.** The parts are applied as they
+arrive while the tab has no language to keep, as before its first response;
+under the number the screen already stands on, as after a change confined to
+formats; and from a server that numbers no decisions, as in a project without
+the I18N feature. Nor does a new decision wait for its page and groups when it
+keeps the language and the region, as a sign-in, a sign-out or a new socket can:
+the response that says so completes the set by itself, as a rule in the same step
+that began it. The exception is a language that comes back while frames of an
+earlier decision are waiting, as in `en → ru → en`. The set of the later decision
+is then gathered to its end: what followed those frames is in the other language,
+and the new answers have to cover it.
+
+| Frame that arrives while a set is gathered | What happens to it |
+|---|---|
+| `handshake_response` | Heard at once; when it names another person, right behind the waiting [signals to the person](#a-signal-and-a-change-of-person). Only its `tabLanguage` and `languageChoice` nodes wait. A response numbered below the latest decision, or without a number after a numbered one, changes neither |
+| The open page's full `page_response` and a `group_response`, with the number of the set | Waits |
+| `hilos_languages_state`, once the list has had its outcome under the number of the set | Waits |
+| `subscription_page_error`, `page_moved`, a refusal of a translated group | Heard at once. A page refusal takes away data the person may no longer see; a refused group keeps the words it has |
+| The welcome, `protected_mode`, `rt_staleness`, `hilos_session_rotate`, `connection_move`, `page_resubscribe` | Heard at once |
+| Everything else: live changes of the page, `subscription_page_*`, table frames, action replies, other signals | Heard at once until a page answer waits. Behind that answer it waits too, so the order of the stream holds, but for [signals to the person](#a-signal-and-a-change-of-person) when the person changes |
+| A full `page_response`, a `group_response` or a group refusal numbered below the latest decision this socket has named | Dropped, the first `en` of `en → ru → en` included |
+
+**The delivery.** The language goes first with its formats, `lang` and `dir`,
+then the mark of the choice, then the waiting frames in the order they arrived.
+Each frame is judged again as it goes out:
+
+- a frame that waited under a number goes out only if that decision is the one
+  being applied;
+- a frame of the page goes out only while the page, its opening and its scope
+  are the ones it came for, so the rows of a page the reader has left, or has
+  been refused meanwhile, are not drawn. A `page_response` is matched by the page
+  key it carries, any other page frame by the page that was open when it arrived;
+- an action reply always goes out;
+- any other signal goes out only while the person the tab had when it arrived is
+  still behind the session.
+
+A listener that throws does not cost the other frames their delivery: the first
+error is raised after the last frame. A frame that arrives during the delivery is
+judged after it.
+
+<a id="a-signal-and-a-change-of-person"></a>
+**A signal and a change of person.** The signals of the last kind do not wait
+through a change of person. A frame does not say whom it is for, and the server
+sends some signals to the next person ahead of the `handshake_response` that
+names them: a guest's name in a project with guests, or the empty
+`hilos_profile_flows` that closes the profile steps of the person before. So when
+a `handshake_response` names another person, or a guest after a person, the
+waiting signals go out first, in the order they arrived, and the response is
+heard right behind them, whatever number it carries. They overtake what came
+ahead of them: the page answer, the frames of the page, the numbered group
+answers and the action replies keep their places and wait for the set. A response
+that names the same person, or leaves the person out, sends nothing ahead.
+
+A notification for the person before is thus heard while they are still the one
+in the tab, and the notification center empties itself when the person changes,
+so the next one does not see it. What a change of person does to the toasts on
+screen is in
+[toasts.md](toasts.md#lifetime-pause-and-what-overflows).
+
+**A later decision** takes the set over. Its own parts alone complete it, and
+what followed an outdated answer keeps its place among the waiting frames.
+
+**The wait has a limit**, `TRANSLATION_SET_WAIT_MS`, 5 seconds from the first
+part of the set; a later decision does not extend it. Then what has come is
+applied, a late part is applied when it arrives, and each joined group that gave
+no outcome is joined again once. After the limit the screen can show two
+languages until the late part comes. That is the agreed exception, not a defect:
+an ordinary switch takes a fraction of a second, and without the limit one failed
+part would hold a ready page and the replies to actions until the server refuses
+it, which can take 30 seconds
+([Timer Ladder](../architecture/transport.md#timer-ladder)).
+
+**A lost socket** drops the set with everything that waited, and the screen keeps
+the language it shows. An action whose reply was waiting ends as disconnected,
+like one whose reply was lost on the way. Decisions are numbered anew on the next
+socket: another language gathers a new set there, and the same one waits for
+nothing.
+
 ## Authoritative backend — no optimistic updates
 
 This is the keystone rule of the runtime. Every user action does two things:

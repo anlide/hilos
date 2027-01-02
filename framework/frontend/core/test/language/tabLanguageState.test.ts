@@ -10,8 +10,11 @@ import {
   hilosTabLanguage,
   type HilosTabLanguage,
 } from '../../src/language/tabLanguageState.js'
+import { bindTranslationSwitch } from '../../src/language/translationSwitch.js'
 import { SIGNAL_HANDSHAKE_RESPONSE } from '../../src/protocol/constants.js'
+import { ScopeManager } from '../../src/state/ScopeManager.js'
 import { subscribeSignal } from '../../src/state/signal.js'
+import { bindPageScope } from '../../src/subscription/bindPageScope.js'
 
 const GERMAN: HilosTabLanguage = {
   languageId: 2,
@@ -375,6 +378,68 @@ describe('a response that cannot replace the answer', () => {
 
     expect(hilosTabLanguage.get()).toEqual(GERMAN)
     expect(attributes.get('lang')).toBe('de')
+  })
+})
+
+describe('on a connection whose server numbers its decisions', () => {
+  /** A connection with the translation switch and neither a page nor a group to wait for. */
+  function numbered() {
+    vi.useFakeTimers()
+    const socket = scriptedSocket()
+    const connection = new HilosConnection({
+      url: 'ws://test/ws',
+      webSocketFactory: () => socket,
+      projectSchemas: { [SIGNAL_HANDSHAKE_RESPONSE]: z.looseObject({}) },
+    })
+    const scopes = new ScopeManager()
+    const releaseLanguage = bindTabLanguageState(connection)
+    const releaseSwitch = bindTranslationSwitch(
+      connection,
+      scopes,
+      bindPageScope(connection, scopes),
+    )
+    release = () => {
+      connection.close()
+      releaseLanguage()
+      releaseSwitch()
+    }
+    connection.connect()
+    socket.emit('open')
+
+    return (
+      tabLanguage: HilosTabLanguage | null,
+      translationRevision?: number,
+    ): void => {
+      const { entities, data } = response(tabLanguage)
+      socket.emit(
+        'message',
+        JSON.stringify({
+          type: SIGNAL_HANDSHAKE_RESPONSE,
+          data: { entities, data: { ...data, translationRevision } },
+        }),
+      )
+    }
+  }
+
+  it('keeps the last answer on a response without a number after a numbered one', () => {
+    const answer = numbered()
+    answer(GERMAN, 1)
+
+    answer(null)
+    expect(hilosTabLanguage.get()).toEqual(GERMAN)
+
+    answer(null, 2)
+    expect(hilosTabLanguage.get()).toBeNull()
+  })
+
+  it('keeps the last answer on a response with a lower number', () => {
+    const answer = numbered()
+    answer(GERMAN, 1)
+    answer(ENGLISH_US, 3)
+    expect(hilosTabLanguage.get()).toEqual(ENGLISH_US)
+
+    answer(GERMAN, 2)
+    expect(hilosTabLanguage.get()).toEqual(ENGLISH_US)
   })
 })
 

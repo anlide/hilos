@@ -144,20 +144,28 @@ stands, two things bring the list again without a new one:
 | `group_response` with `translationRevision: N` | The answer to decision `N`; an update while no answer or refusal numbered `N` has been written; an update the socket master had to request from the library |
 | `group_response` without the number | The answer to a join and every update while the tab has no decision |
 | `hilos_languages_state` | Every other update under decision `N`. Its payload is the list alone, without a number |
-| `subscription_group_error` with `translationRevision: N` | A failure to answer decision `N`. The browser keeps the list it has and joins again with the next `handshake_response` that names a language |
+| `subscription_group_error` with `translationRevision: N` | A failure to answer decision `N`. The join stands, so a later answer still counts. The browser keeps the list it has and joins again with the next `handshake_response` that names a language |
 
-For a browser that follows the numbers:
+The browser follows the numbers, and under another language it applies the list
+together with the page and the shared strings
+([Another language reaches the screen whole](../frontend/core-and-connection.md#another-language-reaches-the-screen-whole)):
 
 - A decision replaced before its outcome was written can be left without one.
-  Wait for the latest decision.
+  The browser waits for the latest decision alone and drops a `group_response`
+  with a lower number.
 - `group_response` with the same `N` can come more than once under one join. A
-  repeat can carry a newer list, so apply it whole and do not drop it as a
-  duplicate.
+  repeat can carry a newer list, so the browser applies each one whole and drops
+  none as a duplicate.
 - `hilos_languages_state` comes after an outcome of the decision it was written
-  for, and belongs to the last decision whose outcome the tab has received.
+  for, and belongs to the last decision whose outcome the tab has received. While
+  the parts of decision `N` are gathered, the browser holds a list that comes
+  after the outcome `N`, a refusal included, and applies it with them. A list
+  that comes before that outcome is no part of decision `N`.
 - A refresh and an update leave after the `handshake_response` of their
   decision. The answer to a join that was still pending when the decision
-  changed can come before it, because the library reads the decision itself.
+  changed can come before it, because the library reads the decision itself. The
+  browser holds such an early answer for that response, unless the tab has no
+  language to keep.
 - While the socket master cannot confirm the tab's decision, an update brings
   no frame. The list follows once it can, as `group_response` with the number;
   a tab without a decision gets it with its first decision or the next update.

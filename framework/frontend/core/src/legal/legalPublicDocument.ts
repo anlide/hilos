@@ -2,6 +2,7 @@
 // answer through its existing subscription; group frames never relabel old text.
 import { z } from 'zod'
 import { ActionError } from '../connection/actionLifecycle.js'
+import { sendPageSubscribe } from '../connection/HilosConnection.js'
 import {
   SIGNAL_TYPE_PAGE_RESPONSE,
   SIGNAL_TYPE_PAGE_SUBSCRIBE,
@@ -326,7 +327,8 @@ export function createHilosLegalPublicDocumentStore(
       const refresh = (): void => {
         if (!current() || refreshPending) return
         requested = expected
-        refreshPending = context.connection.send(
+        refreshPending = sendPageSubscribe(
+          context.connection,
           JSON.stringify({
             type: SIGNAL_TYPE_PAGE_SUBSCRIBE,
             page: options.page,

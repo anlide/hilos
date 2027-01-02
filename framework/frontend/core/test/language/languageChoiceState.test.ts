@@ -20,13 +20,22 @@ import {
 } from '../../src/language/languageChoiceState.js'
 import {
   bindTabLanguageState,
+  hilosTabLanguage,
   type HilosTabLanguage,
 } from '../../src/language/tabLanguageState.js'
-import { SIGNAL_HANDSHAKE_RESPONSE } from '../../src/protocol/constants.js'
+import { bindTranslationSwitch } from '../../src/language/translationSwitch.js'
+import {
+  SIGNAL_HANDSHAKE_RESPONSE,
+  SIGNAL_TYPE_PAGE_RESPONSE,
+} from '../../src/protocol/constants.js'
 import { bindSessionScope } from '../../src/session/sessionScope.js'
 import { bindSignOut } from '../../src/session/signOut.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
 import { subscribeSignal } from '../../src/state/signal.js'
+import {
+  bindPageScope,
+  PAGE_SIGNAL_SCHEMAS,
+} from '../../src/subscription/bindPageScope.js'
 
 import {
   sessionActionProof,
@@ -310,6 +319,58 @@ describe('reading the choice off a handshake response', () => {
     connection.emit('theme_settings', response(GERMAN))
 
     expect(hilosLanguageChoice.get()).toBeNull()
+  })
+
+  it('publishes the choice together with the language the open page waits for', () => {
+    vi.useFakeTimers()
+    const socket = scriptedSocket()
+    const connection = new HilosConnection({
+      url: 'ws://test/ws',
+      webSocketFactory: () => socket,
+      projectSchemas: {
+        ...PAGE_SIGNAL_SCHEMAS,
+        [SIGNAL_HANDSHAKE_RESPONSE]: z.looseObject({}),
+      },
+    })
+    const scopes = new ScopeManager()
+    releaseTab = bindTabLanguageState(connection)
+    release = bindLanguageChoiceState(
+      connection,
+      new ActionLifecycle(connection),
+    )
+    const pages = bindPageScope(connection, scopes)
+    const releaseSwitch = bindTranslationSwitch(connection, scopes, pages)
+    const push = (type: string, data: unknown): void =>
+      socket.emit('message', JSON.stringify({ type, data }))
+    const answer = (
+      tabLanguage: HilosTabLanguage,
+      languageChoice: HilosLanguageChoice,
+      translationRevision: number,
+    ): void =>
+      push(SIGNAL_HANDSHAKE_RESPONSE, {
+        entities: { currentUser: null },
+        data: { tabLanguage, languageChoice, translationRevision },
+      })
+    connection.connect()
+    socket.emit('open')
+    pages.releaseOnSession()
+    pages.subscribe('tasks')
+    answer(GERMAN_TAB, GERMAN, 1)
+    expect(hilosLanguageChoice.get()).toEqual(GERMAN)
+
+    answer({ ...GERMAN_TAB, languageId: 3, languageCode: 'ru' }, RUSSIAN, 2)
+    expect(hilosTabLanguage.get()).toEqual(GERMAN_TAB)
+    expect(hilosLanguageChoice.get()).toEqual(GERMAN)
+
+    push(SIGNAL_TYPE_PAGE_RESPONSE, {
+      page: 'tasks',
+      translationRevision: 2,
+      translationOpening: 1,
+    })
+    expect(hilosTabLanguage.get()?.languageCode).toBe('ru')
+    expect(hilosLanguageChoice.get()).toEqual(RUSSIAN)
+    connection.close()
+    releaseSwitch()
   })
 
   it('keeps the last answer on a response its socket no longer stands behind', () => {

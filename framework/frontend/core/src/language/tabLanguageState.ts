@@ -1,11 +1,14 @@
 // The language and region one tab is shown in, as the server decided them for
-// this connection and told the tab on every handshake response. Module memory is
-// this tab's projection, not a second durable source: the server keeps the tab's
-// pair on its connection row and restates it in the next response, so nothing
-// here is replicated back (Hilos::$rt was weighed and not chosen;
-// docs/agents/framework-first.md, docs/agents/architecture/language-and-region.md).
+// this connection and told the tab on every handshake response. Another language
+// is published together with the page and the shared strings written in it
+// (translationSwitch.ts). Module memory is this tab's projection, not a second
+// durable source: the server keeps the tab's pair on its connection row and
+// restates it in the next response, so nothing here is replicated back
+// (Hilos::$rt was weighed and not chosen; docs/agents/framework-first.md,
+// docs/agents/architecture/language-and-region.md).
 import { z } from 'zod'
 import {
+  applyTranslationNode,
   isProjectSignalFromCurrentSocket,
   type HilosConnection,
 } from '../connection/HilosConnection.js'
@@ -101,10 +104,11 @@ function publish(next: HilosTabLanguage | null): void {
 
 /**
  * Bind this tab's language before the socket opens. The tab knows no language
- * until its connection's first response; every later response from the current
- * socket replaces it at once, with no reload. A second bind releases the first;
- * the returned release is idempotent, cannot undo a newer binding, and leaves
- * the last answer readable until the next bind.
+ * until its connection's first response; a later response from the current
+ * socket replaces it with no reload, at the moment the connection's translation
+ * switch chooses, or at once on a connection without one. A second bind releases
+ * the first; the returned release is idempotent, cannot undo a newer binding,
+ * and leaves the last answer readable until the next bind.
  *
  * @param connection The application's one connection.
  * @returns A release for this binding's connection listener.
@@ -123,7 +127,10 @@ export function bindTabLanguageState(connection: HilosConnection): () => void {
     }
     const response = handshakeTabLanguageSchema.safeParse(signal.data)
     if (response.success) {
-      publish(response.data.data.tabLanguage)
+      const { tabLanguage } = response.data.data
+      applyTranslationNode(connection, 'tabLanguage', () =>
+        publish(tabLanguage),
+      )
     }
   })
 

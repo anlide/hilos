@@ -1,7 +1,10 @@
 // Legal agreement state and its page-data text section (HIL-498).
 import { z } from 'zod'
 import { type ActionLifecycle } from '../connection/actionLifecycle.js'
-import { type HilosConnection } from '../connection/HilosConnection.js'
+import {
+  type HilosConnection,
+  sendPageSubscribe,
+} from '../connection/HilosConnection.js'
 import { formatCalendarDay, formatMoment } from '../format/moment.js'
 import { type ScopeManager } from '../state/ScopeManager.js'
 import { SIGNAL_TYPE_PAGE_SUBSCRIBE } from '../protocol/constants.js'
@@ -150,7 +153,8 @@ export function createHilosLegalAgreementsStore(context: HilosLegalContext) {
         ) {
           // A group frame carries no text. Keep the previous matched state/text pair until
           // the page answers with both; never relabel cached clauses as a new acceptance.
-          context.connection.send(
+          sendPageSubscribe(
+            context.connection,
             JSON.stringify({
               type: SIGNAL_TYPE_PAGE_SUBSCRIBE,
               page: HilosPages.PROFILE_AGREEMENTS,

@@ -462,6 +462,10 @@ export {
   type HilosPageTranslations,
 } from '../language/pageTranslations.js'
 export {
+  groupTranslations,
+  type HilosGroupTranslations,
+} from '../language/groupTranslations.js'
+export {
   formatHilosLanguageLabel,
   hilosLanguageMenu,
   LANGUAGE_MENU_COPY,

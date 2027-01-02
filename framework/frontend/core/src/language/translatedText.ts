@@ -1,9 +1,14 @@
 // One word or one string in the language the server chose for the reader, and
 // what the page shows of it. The records and the refusals are those of PHP
 // TranslatedNoun and TranslatedString, so one record gives one answer on both
-// sides (docs/agents/architecture/language-and-region.md).
+// sides (docs/agents/architecture/language-and-region.md). A page and a strings
+// group read a delivered set by the same rule: whole or not at all.
 import { z } from 'zod'
-import { selectIntegerForm } from './integerForms.js'
+import {
+  integerFormsFor,
+  selectIntegerForm,
+  type IntegerForm,
+} from './integerForms.js'
 
 interface TranslatedStringFields {
   readonly key: string
@@ -67,6 +72,87 @@ export const translatedNounSchema = z.object({
   title: z.string().nullable(),
   forms: pluralFormsSchema.nullable(),
 }) satisfies z.ZodType<HilosTranslatedNoun>
+
+function requiredFormsFor(tag: string): readonly IntegerForm[] | null {
+  try {
+    return integerFormsFor(tag)
+  } catch {
+    return null
+  }
+}
+
+function hasAllForms(
+  forms: Readonly<Record<string, string>>,
+  required: readonly IntegerForm[],
+): boolean {
+  return required.every((form) => Object.hasOwn(forms, form))
+}
+
+function isValidTranslatedString(entry: HilosTranslatedString): boolean {
+  if (entry.tag === null) {
+    return entry.text === null
+  }
+  const required = requiredFormsFor(entry.tag)
+  if (required === null || entry.text === null) {
+    return false
+  }
+  if (entry.number === null) {
+    return true
+  }
+
+  return hasAllForms(entry.text, required)
+}
+
+function isValidTranslatedNoun(entry: HilosTranslatedNoun): boolean {
+  if (entry.tag === null) {
+    return entry.title === null && entry.forms === null
+  }
+  const required = requiredFormsFor(entry.tag)
+  if (required === null || entry.title === null || entry.forms === null) {
+    return false
+  }
+
+  return hasAllForms(entry.forms, required)
+}
+
+function indexByKey<Entry extends { readonly key: string }>(
+  entries: readonly Entry[],
+  isValid: (entry: Entry) => boolean,
+): ReadonlyMap<string, Entry> | null {
+  const index = new Map<string, Entry>()
+  for (const entry of entries) {
+    if (index.has(entry.key) || !isValid(entry)) {
+      return null
+    }
+    index.set(entry.key, entry)
+  }
+
+  return index
+}
+
+/**
+ * The strings of one delivered set by key, or null when the set cannot be read:
+ * a key repeats, a tag is unknown, or a text or a plural form is missing.
+ *
+ * @param strings The strings as the server sent them.
+ */
+export function indexTranslatedStrings(
+  strings: readonly HilosTranslatedString[],
+): ReadonlyMap<string, HilosTranslatedString> | null {
+  return indexByKey(strings, isValidTranslatedString)
+}
+
+/**
+ * The words of one delivered set by key, or null when the set cannot be read,
+ * by the rule of {@link indexTranslatedStrings}.
+ *
+ * @param nouns The words as the server sent them.
+ */
+export function indexTranslatedNouns(
+  nouns: readonly HilosTranslatedNoun[],
+): ReadonlyMap<string, HilosTranslatedNoun> | null {
+  return indexByKey(nouns, isValidTranslatedNoun)
+}
 
 const SUBSTITUTION = /\[\[:(.*?)\]\]/gs
 

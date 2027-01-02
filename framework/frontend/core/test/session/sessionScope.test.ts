@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   bindSessionScope,
   handshakeResponseAck,
+  handshakeResponseUserId,
   sessionUserName,
   sessionUserPhoto,
   sessionUserIsAdmin,
@@ -464,6 +465,35 @@ describe('sessionScope', () => {
 
     expect(id.get()).toBe(1)
   })
+
+  it.each([
+    ['another person', { me: { id: 8 } }, 8],
+    ['an id sent as text', { me: { id: '8' } }, 8],
+    ['an id that is no number', { me: { id: 'ada' } }, null],
+    ['a list in the slot', { me: [{ id: 8 }] }, null],
+    ['a guest', { me: null }, null],
+    ['no such slot', { currentUser: { id: 8 } }, undefined],
+    ['no entities', undefined, undefined],
+  ])(
+    'reads off the frame the person the session takes from it: %s',
+    (_, entities, named) => {
+      const connection = fakeConnection()
+      const scopes = new ScopeManager()
+      const options = { currentUserSlot: 'me' }
+      bindSessionScope(
+        connection as unknown as HilosConnection,
+        scopes,
+        options,
+      )
+      const id = sessionUserId(scopes, options)
+      connection.emitHandshakeResponse({ entities: { me: { id: 7 } } })
+      const frame = { entities, data: { accessLossReason: null } }
+
+      expect(handshakeResponseUserId(frame, options)).toBe(named)
+      connection.emitHandshakeResponse(frame)
+      expect(id.get()).toBe(named === undefined ? 7 : named)
+    },
+  )
 
   it('resolves the current user under a custom slot, type, and name field', () => {
     const connection = fakeConnection()

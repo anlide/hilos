@@ -1,12 +1,20 @@
 import { type ActionLifecycle } from '../../src/connection/actionLifecycle.js'
 import {
-  type HilosConnection,
+  HilosConnection,
   pageAnalyticsEnabled,
 } from '../../src/connection/HilosConnection.js'
+import { SIGNAL_TYPE_PAGE_RESPONSE } from '../../src/protocol/constants.js'
 import { type ProjectSignal } from '../../src/protocol/parseSignal.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
 import { ingest } from '../../src/state/normalizer.js'
 import {
+  bindPageScope,
+  PAGE_SIGNAL_SCHEMAS,
+} from '../../src/subscription/bindPageScope.js'
+import { Socket } from '../status/fixtures.js'
+import {
+  LEGAL_AGREEMENTS_SIGNAL_SCHEMAS,
+  SIGNAL_LEGAL_AGREEMENTS_STATE,
   type HilosLegalAgreement,
   type HilosLegalClause,
   type HilosLegalChange,
@@ -204,6 +212,55 @@ export function legalContext(
         } as ProjectSignal)
     },
     listenerCount: () => listeners.size,
+  }
+}
+
+/**
+ * A page opened by a signed-in reader over the real connection and page scope. Only
+ * the socket is scripted, so the connection counts the openings and the caller
+ * answers each of them by its number.
+ *
+ * @param page The page opened first.
+ */
+export function openedPageWorld(page: string) {
+  const socket = new Socket()
+  const connection = new HilosConnection({
+    url: 'ws://test/ws',
+    projectSchemas: {
+      ...PAGE_SIGNAL_SCHEMAS,
+      ...LEGAL_AGREEMENTS_SIGNAL_SCHEMAS,
+    },
+    webSocketFactory: () => socket,
+  })
+  connection.connect()
+  socket.emit('open')
+  const scopes = new ScopeManager()
+  scopes.session.data.set('currentUser', { type: 'user', id: 1 })
+  const pages = bindPageScope(connection, scopes)
+  pages.releaseOnSession()
+  pages.subscribe(page)
+
+  return {
+    context: { connection, scopes, actions: {} as ActionLifecycle },
+    pages,
+    /** Every frame the connection has handed to the socket. */
+    frames: (): unknown[] =>
+      socket.send.mock.calls.map(([text]) => JSON.parse(String(text))),
+    /** The group frame that moves the agreements without their texts. */
+    group: (agreements: unknown): void =>
+      socket.push(SIGNAL_LEGAL_AGREEMENTS_STATE, agreements),
+    /** The whole answer of a page to one numbered opening. */
+    answer: (
+      page: string,
+      translationOpening: number,
+      data: Readonly<Record<string, unknown>>,
+    ): void =>
+      socket.push(SIGNAL_TYPE_PAGE_RESPONSE, {
+        page,
+        translationRevision: 1,
+        translationOpening,
+        payload: { data },
+      }),
   }
 }
 
