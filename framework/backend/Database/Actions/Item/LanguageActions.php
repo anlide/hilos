@@ -85,7 +85,7 @@ class LanguageActions extends DbActions
     }
 
     /**
-     * Removes the language and its unlocked base country names in one transaction.
+     * Removes the language and its associated unlocked base language and country names in one transaction.
      *
      * People's choices are not counted here: the admin's delete actions refuse a chosen language before calling this;
      * test cleanup removes a language under its people, whose choice then reads as the default language.
@@ -123,6 +123,9 @@ class LanguageActions extends DbActions
 
             foreach (Hilos::$db->countryNames->unlockedBaseNamesInLanguage($this->object->id) as $countryName) {
                 $countryName->actions->deleteUnlockedBaseInTransaction();
+            }
+            foreach (Hilos::$db->languageNames->unlockedBaseNamesForLanguage($this->object->id) as $languageName) {
+                $languageName->actions->deleteUnlockedBaseInTransaction();
             }
             $this->object->delete();
             unset($objectCollection[$idString]);

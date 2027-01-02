@@ -490,7 +490,7 @@ test('language.life', async ({ page, i18n }) => {
     )
     await clickSubmit(expect, page.getByTestId('language-card-delete'))
     await expect(page.getByTestId('i18n-language-delete-window')).toContainText(
-      "Deleting it also removes the built-in catalog's country names written in it.",
+      'Deleting it also removes the names that nobody has edited: country and language names written in it, and its own name in other languages.',
     )
     await clickSubmit(expect, page.getByTestId('i18n-language-delete-cancel'))
     await expect(page.getByTestId('i18n-language-delete-window')).toHaveCount(0)

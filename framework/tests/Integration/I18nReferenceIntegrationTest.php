@@ -391,8 +391,12 @@ final class I18nReferenceIntegrationTest extends FrameworkIntegrationTestCase
         $name = Hilos::$db->languageNames->actions->createManual($named, $writing, null, '');
         $translation = Hilos::$db->languageNames->actions->createManual($named, $other, null, 'Translation');
         $nameOverride = Hilos::$db->languageNames->actions->createManual($named, $writing, $locale, 'Override');
+        Database::sqlRun('UPDATE `hilos_language_name` SET `locked` = 0 WHERE `id` = ?', [$translation->id]);
+        $translation->getObject()->locked = false;
 
-        $this->assertQuietReads(function () use ($named, $writing, $other, $country, $emptyCountry, $locale, $base, $name, $override): void {
+        $this->assertQuietReads(function () use (
+            $named, $writing, $other, $country, $emptyCountry, $locale, $base, $name, $override, $translation,
+        ): void {
             self::assertSame($base->getObject(), Hilos::$db->countryNames->findBase($country->id, $writing->id)->getObject());
             self::assertSame($override->getObject(), Hilos::$db->countryNames->findOverride($country->id, $writing->id, $locale->id)->getObject());
             self::assertSame($name->getObject(), Hilos::$db->languageNames->findBase($named->id, $writing->id)->getObject());
@@ -408,6 +412,14 @@ final class I18nReferenceIntegrationTest extends FrameworkIntegrationTestCase
             self::assertSame(1, Hilos::$db->languageNames->countBaseNamesForLanguage($named->id));
             self::assertTrue(Hilos::$db->languageNames->hasManualNameForLanguage($named->id));
             self::assertTrue(Hilos::$db->languageNames->hasManualNameForLanguage($writing->id), 'The writing side of OR also counts');
+            $languageNames = Hilos::$db->languageNames;
+            foreach ([$named->id, $other->id] as $languageId) {
+                self::assertSame([$translation->id], $languageNames->getObjectCollection()->unlockedBaseNamesForLanguage($languageId)->keys());
+                $unlocked = $languageNames->unlockedBaseNamesForLanguage($languageId);
+                self::assertCount(1, $unlocked);
+                self::assertSame($languageNames[$translation->id], $unlocked->first());
+            }
+            self::assertCount(0, $languageNames->unlockedBaseNamesForLanguage($writing->id));
             self::assertSame(LanguageCardSummary::DELETE_NAMES, Hilos::$db->languages->cardSummary($named->id)->deleteReason);
             self::assertSame(1, Hilos::$db->languages->cardSummary($named->id)->nameCount);
             self::assertFalse(Hilos::$db->countryNames->hasForCountry(-1));
@@ -426,8 +438,11 @@ final class I18nReferenceIntegrationTest extends FrameworkIntegrationTestCase
         $base->actions->edit('');
         $translation->actions->edit('');
         $name->actions->edit('Name');
-        $this->assertQuietReads(function () use ($named, $writing, $country, $name, $nameOverride, $override): void {
+        $this->assertQuietReads(function () use ($named, $writing, $other, $country, $name, $nameOverride, $override): void {
             self::assertCount(0, Hilos::$db->countryNames->unlockedBaseNamesInLanguage($writing->id));
+            foreach ([$named->id, $writing->id, $other->id] as $languageId) {
+                self::assertCount(0, Hilos::$db->languageNames->unlockedBaseNamesForLanguage($languageId));
+            }
             self::assertSame(0, Hilos::$db->countryNames->countBaseNamesForCountry($country->id));
             self::assertSame(1, Hilos::$db->languageNames->countBaseNamesForLanguage($named->id));
             self::assertSame($name->getObject(), Hilos::$db->languageNames->findBase($named->id, $writing->id)->getObject());

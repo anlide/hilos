@@ -1233,7 +1233,7 @@ final class I18nLibraryAgent extends AbstractHilosAgent
     }
 
     /**
-     * The item action removes the fixture and its catalog country names in its own transaction.
+     * The item action removes the fixture and its unlocked base language and country names in its own transaction.
      * An absent fixture is already clean, so teardown may follow a failed setup too.
      *
      * @param CommandRequestDTO $data Request carrying a built-in language code

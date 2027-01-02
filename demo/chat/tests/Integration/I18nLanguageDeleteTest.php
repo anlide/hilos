@@ -40,6 +40,7 @@ use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\Entity\Item\CountryName as EntityCountryName;
 use Hilos\Database\Entity\Item\Language as EntityLanguage;
+use Hilos\Database\Entity\Item\LanguageName as EntityLanguageName;
 use Hilos\Database\Entity\Item\User as EntityUser;
 use Hilos\Database\Exception\SqlRuntime\ForeignKeyConstraintException;
 use Hilos\Database\View\Item\Country;
@@ -286,6 +287,42 @@ final class I18nLanguageDeleteTest extends IntegrationTestCase
         self::assertArrayHasKey('gb', Hilos::$db->countries);
     }
 
+    public function testUnlockedBaseLanguageNamesAreRemovedInBothDirections(): void
+    {
+        $english = Hilos::$db->languages['en'];
+        $french = Hilos::$db->languages['fr'];
+        $german = $this->underAgent($this->agent, static function () use ($english, $french): Language {
+            $german = Hilos::$db->languages->actions->create('de', 'Deutsch', false);
+            Hilos::$db->languageNames->actions->takeFromCldr($english, ['fr' => 'French', 'de' => 'German']);
+            Hilos::$db->languageNames->actions->takeFromCldr($french, ['en' => 'Anglais']);
+            return $german;
+        });
+        $languageId = $french->id;
+        $names = Hilos::$db->languageNames;
+        $frenchInEnglish = $names->findBase($languageId, $english->id);
+        $englishInFrench = $names->findBase($english->id, $languageId);
+        $germanInEnglish = $names->findBase($german->id, $english->id);
+        self::assertNotNull($frenchInEnglish);
+        self::assertNotNull($englishInFrench);
+        self::assertNotNull($germanInEnglish);
+        $frenchInEnglishId = $frenchInEnglish->id;
+        $englishInFrenchId = $englishInFrench->id;
+        $germanInEnglishId = $germanInEnglish->id;
+        self::assertTrue(Hilos::$db->languages->cardSummary($languageId)->canDelete);
+
+        $this->underAgent($this->agent, static fn () => $french->actions->delete());
+
+        self::assertArrayNotHasKey('fr', Hilos::$db->languages);
+        self::assertSame(0, EntityLanguage::count([EntityLanguage::id => $languageId]));
+        self::assertArrayNotHasKey($frenchInEnglishId, $names);
+        self::assertArrayNotHasKey($englishInFrenchId, $names);
+        self::assertSame(0, EntityLanguageName::count([EntityLanguageName::language_id => $languageId]));
+        self::assertSame(0, EntityLanguageName::count([EntityLanguageName::in_language_id => $languageId]));
+        self::assertSame($germanInEnglishId, $names->findBase($german->id, $english->id)?->id);
+        self::assertSame('German', $names[$germanInEnglishId]->name);
+        self::assertSame(1, EntityLanguageName::count());
+    }
+
     /** @throws HilosException When the existing command, its reply or a fixture write fails */
     public function testExistingCommandRemovesCatalogNamesAndAllowsRepeatedCleanup(): void
     {
@@ -462,20 +499,18 @@ final class I18nLanguageDeleteTest extends IntegrationTestCase
     /** @throws HilosException When fixture creation or rollback fails unexpectedly */
     public function testForeignKeyFailureRestoresAlreadyDeletedCatalogRowsAndOrmObjects(): void
     {
-        $bases = $this->underAgent($this->agent, static function (): array {
-            $bases = [
+        [$countryBases, $override] = $this->underAgent($this->agent, static function (): array {
+            $countryBases = [
                 Hilos::$db->countryNames->actions->createCatalogBase(Hilos::$db->countries['gb'], Hilos::$db->languages['fr'], 'Royaume-Uni'),
                 Hilos::$db->countryNames->actions->createCatalogBase(Hilos::$db->countries['us'], Hilos::$db->languages['fr'], 'États-Unis'),
             ];
-            // This inconsistent unlocked reference passes the manual-name verdict and leaves the FK as the final barrier.
-            Database::sqlRun('INSERT INTO hilos_language_name (language_id, in_language_id, name, locked) VALUES (?, ?, ?, 0)', [
-                Hilos::$db->languages['en']->id, Hilos::$db->languages['fr']->id, 'Anglais',
-            ]);
-            Hilos::$db->reHydrateCollection(HilosDbContext::languageNames);
-            return $bases;
+            return [$countryBases, self::createUnlockedFrenchNameOverride()];
         });
         $languageId = Hilos::$db->languages['fr']->id;
         $languageObject = Hilos::$db->languages['fr']->getObject();
+        $translation = Hilos::$db->languageNames->findBase($languageId, $override->inLanguageId);
+        self::assertNotNull($translation);
+        $translationId = $translation->id;
         self::assertTrue(Hilos::$db->languages->cardSummary($languageId)->canDelete);
         $mirror = new I18nLanguageDeleteMirror();
         SourceChangeBus::subscribe($mirror);
@@ -490,9 +525,10 @@ final class I18nLanguageDeleteTest extends IntegrationTestCase
             $mirror->active = false;
         }
 
-        self::assertCount(2, $mirror->rowCountsAtDeletion);
-        foreach ($bases as $base) {
-            self::assertSame(0, $mirror->rowCountsAtDeletion[(string)$base->id]);
+        $countryCounts = $mirror->rowCountsAtDeletion[HilosDbContext::countryNames];
+        self::assertCount(2, $countryCounts);
+        foreach ($countryBases as $base) {
+            self::assertSame(0, $countryCounts[$base->id]);
             self::assertSame(1, EntityCountryName::count([EntityCountryName::id => $base->id]));
             self::assertSame($base->getObject(), Hilos::$db->countryNames[$base->id]->getObject());
             self::assertTrue($base->getObject()->isRelated());
@@ -501,14 +537,22 @@ final class I18nLanguageDeleteTest extends IntegrationTestCase
         self::assertSame(1, EntityLanguage::count([EntityLanguage::id => $languageId]));
         self::assertSame($languageObject, Hilos::$db->languages['fr']->getObject());
         self::assertTrue($languageObject->isRelated());
-        self::assertSame('Anglais', Hilos::$db->languageNames->findBase(Hilos::$db->languages['en']->id, $languageId)->name);
+        self::assertSame([$translationId => 0], $mirror->rowCountsAtDeletion[HilosDbContext::languageNames]);
+        self::assertSame(1, EntityLanguageName::count([EntityLanguageName::id => $translationId]));
+        self::assertSame($translation->getObject(), Hilos::$db->languageNames[$translationId]->getObject());
+        self::assertTrue($translation->getObject()->isRelated());
+        self::assertSame('French', Hilos::$db->languageNames->findBase($languageId, $override->inLanguageId)->name);
+        self::assertSame('French (UK)', Hilos::$db->languageNames->findOverride(
+            $languageId, $override->inLanguageId, $override->localeId,
+        )->name);
 
-        $this->underAgent($this->agent, static function () use ($languageId): void {
-            Hilos::$db->languageNames->findBase(Hilos::$db->languages['en']->id, $languageId)->actions->delete();
+        $this->underAgent($this->agent, static function () use ($override): void {
+            $override->actions->delete();
             Hilos::$db->languages['fr']->actions->delete();
         });
         self::assertArrayNotHasKey('fr', Hilos::$db->languages);
         self::assertSame(0, EntityCountryName::count([EntityCountryName::language_id => $languageId]));
+        self::assertSame(0, EntityLanguageName::count([EntityLanguageName::language_id => $languageId]));
     }
 
     /** @return iterable<string, array{bool}> Both page action doors */
@@ -658,9 +702,7 @@ final class I18nLanguageDeleteTest extends IntegrationTestCase
     {
         $base = $this->underAgent($this->agent, static function (): CountryName {
             $base = Hilos::$db->countryNames->actions->createCatalogBase(Hilos::$db->countries['gb'], Hilos::$db->languages['fr'], 'Royaume-Uni');
-            Database::sqlRun('INSERT INTO hilos_language_name (language_id, in_language_id, name, locked) VALUES (?, ?, ?, 0)', [
-                Hilos::$db->languages['en']->id, Hilos::$db->languages['fr']->id, 'Anglais',
-            ]);
+            self::createUnlockedFrenchNameOverride();
             return $base;
         });
         $failure = $this->dispatchDelete($fromList, 'fr');
@@ -765,6 +807,20 @@ final class I18nLanguageDeleteTest extends IntegrationTestCase
         self::assertFalse(Hilos::$db->languages->cardSummary(Hilos::$db->languages['fr']->id)->canDelete);
     }
 
+    /** @return LanguageName Unlocked override for French in en-GB */
+    private static function createUnlockedFrenchNameOverride(): LanguageName
+    {
+        $french = Hilos::$db->languages['fr'];
+        $english = Hilos::$db->languages['en'];
+        $locale = self::createLocale($english, Hilos::$db->countries['gb']);
+        Hilos::$db->languageNames->actions->takeFromCldr($english, ['fr' => 'French']);
+        $override = Hilos::$db->languageNames->actions->createManual($french, $english, $locale, 'French (UK)');
+        // An unlocked override is outside the base cleanup and still holds its named language by foreign key.
+        Database::sqlRun('UPDATE hilos_language_name SET locked = 0 WHERE id = ?', [$override->id]);
+        $override->getObject()->locked = false;
+        return $override;
+    }
+
     /**
      * @param Language $language Locale's language
      * @param ?Country $country Its country, or null for a countryless locale
@@ -805,7 +861,7 @@ final class I18nLanguageDeleteMirror implements SourceMirrorSubscriberInterface
 {
     public bool $active = true;
 
-    /** @var array<string, int> Remaining SQL rows by deleted name id at the moment of removal */
+    /** @var array<string, array<int, int>> Remaining SQL rows by collection and deleted name id at the moment of removal */
     public array $rowCountsAtDeletion = [];
 
     /**
@@ -815,9 +871,14 @@ final class I18nLanguageDeleteMirror implements SourceMirrorSubscriberInterface
      */
     public function onSourceChange(SourceChange $change, SourceChangeProvenance $provenance): void
     {
-        if ($this->active && $change->isDb() && $change->sourceKey === HilosDbContext::countryNames
-            && $change->mutationType === TableMutationType::Delete) {
-            $this->rowCountsAtDeletion[$change->sourceId] = EntityCountryName::count([EntityCountryName::id => (int)$change->sourceId]);
+        if (!$this->active || !$change->isDb() || $change->mutationType !== TableMutationType::Delete) {
+            return;
+        }
+        $id = (int)$change->sourceId;
+        if ($change->sourceKey === HilosDbContext::countryNames) {
+            $this->rowCountsAtDeletion[$change->sourceKey][$id] = EntityCountryName::count([EntityCountryName::id => $id]);
+        } elseif ($change->sourceKey === HilosDbContext::languageNames) {
+            $this->rowCountsAtDeletion[$change->sourceKey][$id] = EntityLanguageName::count([EntityLanguageName::id => $id]);
         }
     }
 }

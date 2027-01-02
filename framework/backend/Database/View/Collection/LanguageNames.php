@@ -71,6 +71,28 @@ class LanguageNames extends DbCollection
     }
 
     /**
+     * @param int $languageId Named or writing language primary id
+     * @return static Unlocked base names referencing the language, indexed by primary id
+     * @throws DatabaseException When the query fails
+     * @throws LogicException When collection classes are not configured
+     * @throws InvalidArgumentException When the query is invalid or a loaded object has the wrong type
+     * @throws HilosException When the empty collection refuses direct initialization
+     * @throws ObjectGetIdStringNotImplementedException When a name has no object key contract
+     * @throws CollectionNotManualException When the manual collection refuses an item
+     */
+    public function unlockedBaseNamesForLanguage(int $languageId): static
+    {
+        $names = static::initEmpty();
+        foreach ($this->objectCollection->unlockedBaseNamesForLanguage($languageId) as $object) {
+            $name = $this->wrap($object);
+            if ($name !== null) {
+                $names->add($name);
+            }
+        }
+        return $names;
+    }
+
+    /**
      * @param int $languageId Named language id
      * @param int $inLanguageId Writing language id
      * @return ?LanguageName Base row, or null

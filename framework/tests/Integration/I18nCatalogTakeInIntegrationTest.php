@@ -30,6 +30,7 @@ use Hilos\Database\DatabaseException;
 use Hilos\Database\Entity\Item\Country as EntityCountry;
 use Hilos\Database\Entity\Item\CountryName as EntityCountryName;
 use Hilos\Database\Entity\Item\I18nReflow as EntityI18nReflow;
+use Hilos\Database\Entity\Item\LanguageName as EntityLanguageName;
 use Hilos\Database\Schema\Schema;
 use Hilos\Database\View\Item\Country;
 use Hilos\Database\View\Item\Language;
@@ -45,10 +46,12 @@ use Hilos\I18n\MeasurementSystem;
 use Hilos\I18n\Weekday;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Throwable;
 
 /**
- * The reflow's write doors against the live framework schema (HIL-1472): what each takes in
- * from the built-in catalog, what it leaves alone, and the one-row record of the fingerprint.
+ * The reference write doors against the live framework schema: built-in catalog reflow,
+ * the one-row fingerprint record, and CLDR language name portions.
  */
 final class I18nCatalogTakeInIntegrationTest extends FrameworkIntegrationTestCase
 {
@@ -336,6 +339,155 @@ final class I18nCatalogTakeInIntegrationTest extends FrameworkIntegrationTestCas
         $before = $this->changes->count;
         Hilos::$db->countryNames->actions->takeAllFromCatalog($english);
         $this->assertSame($before, $this->changes->count, 'A second take-in writes nothing');
+    }
+
+    public function testCldrPortionsCreateAndRefreshOnlyUnlockedBaseNames(): void
+    {
+        $english = Hilos::$db->languages->actions->create('en', 'English', false);
+        $french = Hilos::$db->languages->actions->create('fr', 'Français', false);
+        $german = Hilos::$db->languages->actions->create('de', 'Deutsch', false);
+        $spanish = Hilos::$db->languages->actions->create('es', 'Español', false);
+        $polish = Hilos::$db->languages->actions->create('pl', 'Polski', false);
+        $portuguese = Hilos::$db->languages->actions->create('pt', 'Português', false);
+        $own = Hilos::$db->languages->actions->create('xx', 'Own', false);
+        $removed = Hilos::$db->languages->actions->create('it', 'Italiano', false);
+        $removed->actions->delete();
+        $french->actions->switchOn();
+        $locale = self::createLocale($english, null);
+        $locale->actions->switchOn();
+        $writingId = $english->id;
+        $names = Hilos::$db->languageNames;
+        $locked = $names->actions->createManual($polish, $english, null, 'Polish (manual)');
+        $empty = $names->actions->createManual($portuguese, $english, null, '');
+        $referenceRows = self::fixtureRows();
+
+        $before = $this->changes->count;
+        Database::transactionStart();
+        try {
+            self::assertSame(2, $names->actions->takeFromCldr($english, ['fr' => 'French', 'de' => 'German']));
+            self::assertSame($before, $this->changes->count);
+            Database::transactionCommit();
+        } catch (Throwable $failure) {
+            Database::transactionRollbackSilent();
+            throw $failure;
+        }
+        self::assertSame($before + 2, $this->changes->count);
+        self::assertFalse($this->changes->sawOpenTransaction);
+
+        $stale = $names->findBase($french->id, $writingId);
+        $omitted = $names->findBase($german->id, $writingId);
+        self::assertNotNull($stale);
+        self::assertNotNull($omitted);
+        $staleId = $stale->id;
+        $omittedId = $omitted->id;
+        self::assertSame('French', $stale->name);
+        self::assertFalse($stale->locked);
+        $override = $names->actions->createManual($french, $english, $locale, 'French (local)');
+        $portion = [
+            'fr' => 'Modern French',
+            'es' => 'Spanish',
+            'pl' => 'Polish',
+            'pt' => 'Portuguese',
+            'xx' => 'Own language',
+            'it' => 'Italian',
+            'en' => 'English',
+        ];
+
+        $before = $this->changes->count;
+        self::assertSame(2, $names->actions->takeFromCldr($english, $portion));
+        self::assertSame($before + 2, $this->changes->count);
+        self::assertSame($staleId, $names->findBase($french->id, $writingId)?->id);
+        self::assertSame('Modern French', $names[$staleId]->name);
+        self::assertFalse($names[$staleId]->locked);
+        self::assertSame($omittedId, $names->findBase($german->id, $writingId)?->id);
+        self::assertSame('German', $names[$omittedId]->name);
+        $created = $names->findBase($spanish->id, $writingId);
+        self::assertNotNull($created);
+        self::assertSame('Spanish', $created->name);
+        self::assertFalse($created->locked);
+        self::assertSame($locked->id, $names->findBase($polish->id, $writingId)?->id);
+        self::assertSame('Polish (manual)', $names[$locked->id]->name);
+        self::assertTrue($names[$locked->id]->locked);
+        self::assertSame($empty->id, $names->findBase($portuguese->id, $writingId)?->id);
+        self::assertSame('', $names[$empty->id]->name);
+        self::assertTrue($names[$empty->id]->locked);
+        self::assertSame($override->id, $names->findOverride($french->id, $writingId, $locale->id)?->id);
+        self::assertSame('French (local)', $names[$override->id]->name);
+        self::assertNull($names->findBase($own->id, $writingId));
+        self::assertNull($names->findBase($writingId, $writingId));
+        self::assertSame(6, EntityLanguageName::count());
+        self::assertSame($referenceRows, self::fixtureRows());
+
+        $createdId = $created->id;
+        $before = $this->changes->count;
+        self::assertSame(0, $names->actions->takeFromCldr($english, $portion));
+        self::assertSame(0, $names->actions->takeFromCldr($own, ['fr' => 'French']));
+        self::assertSame(0, $names->actions->takeFromCldr($removed, ['fr' => 'Francese']));
+        self::assertSame($before, $this->changes->count);
+        self::assertSame($createdId, $names->findBase($spanish->id, $writingId)?->id);
+    }
+
+    public function testSameCldrPortionRestoresADeletedBaseWithoutItsOverride(): void
+    {
+        $english = Hilos::$db->languages->actions->create('en', 'English', false);
+        $french = Hilos::$db->languages->actions->create('fr', 'Français', false);
+        $locale = self::createLocale($english, null);
+        $names = Hilos::$db->languageNames;
+        $portion = ['fr' => 'French'];
+        self::assertSame(1, $names->actions->takeFromCldr($english, $portion));
+        $base = $names->findBase($french->id, $english->id);
+        self::assertNotNull($base);
+        $baseId = $base->id;
+        $base->actions->edit('French (manual)');
+        $names->actions->createManual($french, $english, $locale, 'French (local)');
+        $base->actions->delete();
+        self::assertNull($names->findBase($french->id, $english->id));
+        self::assertNull($names->findOverride($french->id, $english->id, $locale->id));
+
+        self::assertSame(1, $names->actions->takeFromCldr($english, $portion));
+
+        $restored = $names->findBase($french->id, $english->id);
+        self::assertNotNull($restored);
+        self::assertNotSame($baseId, $restored->id);
+        self::assertSame('French', $restored->name);
+        self::assertFalse($restored->locked);
+        self::assertNull($names->findOverride($french->id, $english->id, $locale->id));
+    }
+
+    /** @return iterable<string, array{string}> Named language of the second, oversized text */
+    public static function oversizedCldrNames(): iterable
+    {
+        yield 'new base' => ['de'];
+        yield 'locked base' => ['fr'];
+        yield 'absent language' => ['it'];
+    }
+
+    /** @param string $code Named language of the oversized text */
+    #[DataProvider('oversizedCldrNames')]
+    public function testCldrPortionValidatesEveryTextBeforeWriting(string $code): void
+    {
+        $english = Hilos::$db->languages->actions->create('en', 'English', false);
+        $french = Hilos::$db->languages->actions->create('fr', 'Français', false);
+        Hilos::$db->languages->actions->create('de', 'Deutsch', false);
+        Hilos::$db->languages->actions->create('es', 'Español', false);
+        $names = Hilos::$db->languageNames;
+        $names->actions->createManual($french, $english, null, 'French (manual)');
+        $rows = Database::sql('SELECT * FROM hilos_language_name ORDER BY id')->rows();
+        $before = $this->changes->count;
+
+        try {
+            $names->actions->takeFromCldr($english, [
+                'es' => 'Spanish',
+                $code => str_repeat('é', EntityLanguageName::NAME_MAX_CHARS + 1),
+            ]);
+            self::fail('An oversized text must reject the entire portion');
+        } catch (ValidationException $failure) {
+            self::assertSame('Name exceeds its column width', $failure->getMessage());
+        }
+
+        self::assertSame($rows, Database::sql('SELECT * FROM hilos_language_name ORDER BY id')->rows());
+        self::assertSame($before, $this->changes->count);
+        self::assertFalse(Database::hasOpenTransactions());
     }
 
     /** @throws HilosException When a database or action fails unexpectedly */

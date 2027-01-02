@@ -31,7 +31,10 @@ export const HILOS_I18N_LANGUAGE_DELETE_COPY = {
   open: 'Delete language',
   rowLabel: (nativeName: string) => `Delete language ${nativeName}`,
   title: (nativeName: string) => `Delete language · ${nativeName}`,
-  body: "This language has no locales or names written by a person, and nobody has chosen it. Deleting it also removes the built-in catalog's country names written in it.",
+  body:
+    'This language has no locales or names written by a person, and nobody has chosen it. ' +
+    'Deleting it also removes the names that nobody has edited: ' +
+    'country and language names written in it, and its own name in other languages.',
   note: "Once a locale, a manual name or a person's choice appears, deletion closes. You can switch the language off instead.",
   reasons: {
     default: 'Cannot delete: this is the default language.',

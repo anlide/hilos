@@ -23,7 +23,7 @@ for implementing that rule and clearing its marker in the same commit under
 - **An imported country** — a country added by an external update, distinct
   from one added by a person (not in the code yet — HIL-2957).
 - **Switched on / switched off** — the row's `enabled` value.
-- **A locked name** — a name protected from reflow by `locked`.
+- **A locked name** — a name protected from reflow and CLDR updates by `locked`.
 - **The i18n library** — the agent holding all five tables and the reflow record.
 
 The epic calls these the language and country libraries; in Hilos terms they
@@ -119,9 +119,10 @@ See [entity libraries](entity-libraries.md) and [truth sources](truth-source.md)
 
 This follows **one entity, one library**: the five tables are one entity for
 that rule, because none of their rows can be written without reading the
-others. Deleting a language carries away country names written in it; a
-country's default locale is a language's locale; a locale is a language ×
-country pair; the reflow writes countries and their names in one pass.
+others. Deleting a language carries away unlocked base country names written
+in it and unlocked base translations that name it or are written in it. A
+country's default locale is a language's locale, and a locale is a language ×
+country pair. The reflow writes countries and their names in one pass.
 Splitting the tables between agents would turn each such write into an
 inter-agent operation, with no reason to place these small, cold tables apart.
 The notifications library is the precedent:
@@ -251,8 +252,9 @@ one line; no extra column protects that gap (owner's decision, 2026-09-12).
   Tests create and enable a known language with `test:i18n:language:on <code>`.
   A test removes its language fixture in teardown with `test:i18n:language:delete <code>`:
   the library calls the existing item delete action, answers after commit, and accepts
-  an already absent fixture. The default-language and database reference guards still
-  apply; the command neither removes dependent rows nor supplies the section's delete UI.
+  an already absent fixture. The action removes unlocked base country names written in
+  the language and unlocked base translations in either direction. The default-language
+  and database reference guards still apply.
   It does not count people's choices: it deletes a language a test person chose, and that
   person's choice then reads as the default language.
 - The language card switches on a disabled language through a confirmation
@@ -318,15 +320,15 @@ reaches open tabs without a reload — see
 
 Only the two names tables have `locked`. Creating or editing a name by hand
 sets the lock, even for `""`. The lock protects the saved text from reflow
-and still lets a person edit or delete it. The catalog contains 2,550
+and CLDR updates and still lets a person edit or delete it. The catalog contains 2,550
 country names. Reflow fills missing bases and refreshes unlocked bases for
 the known languages present here.
 
 The names pages apply these deletion rules today.
 
 - Deleting a base language name removes it and its locale overrides in one
-  transaction. Language translations are manual. The built-in catalog has
-  none to restore.
+  transaction. The pair stays empty until a CLDR portion supplies its base
+  translation again.
 - Deleting a base country name removes it and its locale overrides. Only a
   pair available in the built-in catalog returns immediately, unlocked.
   If either code is absent from the catalog, the pair stays without a base.
@@ -631,13 +633,19 @@ recreating deleted overrides
 For display selection and fallback labels, see
 [Country Names](language-and-region.md#country-names).
 
-**Language names.** Supply only base translations between two different
-known languages already installed, respecting manual locks and leaving
-locale overrides alone (not in the code yet — HIL-2959). Create no languages
-or locales and leave native names, writing direction, switches and formats
-unchanged (not in the code yet — HIL-2959). After deletion of a base
-translation, show the native name until the pair arrives again, even from
-the same release, and restore only the base (not in the code yet — HIL-2959).
+**Language names.** `LanguageNamesActions::takeFromCldr()` accepts one portion
+of translations keyed by named language code for one writing language. Both
+languages must be known, installed and distinct. The action creates missing
+bases unlocked and updates changed unlocked bases in place. It leaves locked
+names, locale overrides, pairs absent from the portion, and the language and
+locale rows untouched. It checks the width of every text before the first
+write and returns the number of bases created or updated.
+
+After deletion of a base translation, the native name is used until the pair
+arrives again. Delivery from the same release can restore the unlocked base.
+Deleted overrides stay absent. The library's external update handler will call
+the action in the transaction that records the accepted portion
+(not in the code yet — HIL-2962).
 
 ### One Attempt At A Time
 
@@ -872,9 +880,10 @@ manually added own countries with a matching source code, see
   by a person, whether naming that language or written in it, and no account
   has chosen it. Locked country names written in it also refuse deletion. A
   guest's choice, kept on the browser session, does not hold deletion.
-- Catalog country names in that language do not block deletion and go with
-  it: the unlocked base names and the language are removed in one transaction.
-  A refusal or failed write rolls back both the rows and their ORM memory.
+- Deletion removes the language, unlocked base country names written in it,
+  and unlocked base translations that name it or are written in it in one
+  transaction. Locale overrides stay subject to the reference guards. A
+  refusal or failed write rolls back both the rows and their ORM memory.
 - The language item action refuses deleting the default language and checks
   every dependency again inside that transaction. Both page actions —
   `hilos_i18n_language_delete` on the card and

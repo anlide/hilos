@@ -44,6 +44,30 @@ class LanguageNameActions extends DbActions
     }
 
     /**
+     * @param string $name New CLDR name
+     * @return bool Whether an unlocked base was refreshed
+     * @throws ItemNotFoundForUpdateException When the row has no persisted id
+     * @throws ValidationException When the row is an override or the name is too wide
+     * @throws HilosException When ownership or persistence refuses the write
+     */
+    public function refreshFromCldr(string $name): bool
+    {
+        $this->ensureCanWrite();
+        if ($this->object->id === null) {
+            throw new ItemNotFoundForUpdateException('Name has no persisted id');
+        }
+        if ($this->object->localeId !== null || mb_strlen($name) > EntityLanguageName::NAME_MAX_CHARS) {
+            throw new ValidationException('CLDR can refresh only a base name within its column width');
+        }
+        if ($this->object->locked) {
+            return false;
+        }
+        $this->object->name = $name;
+        $this->object->sync();
+        return true;
+    }
+
+    /**
      * A base and its overrides are removed in one transaction.
      *
      * @throws ItemNotFoundForDeleteException When the row has no persisted id
@@ -72,6 +96,25 @@ class LanguageNameActions extends DbActions
             Database::transactionRollbackSilent();
             throw $failure;
         }
+    }
+
+    /**
+     * Joins the caller's open transaction and removes only this unlocked base row.
+     *
+     * @throws ItemNotFoundForDeleteException When the row has no persisted id
+     * @throws ValidationException When the row is locked or is a locale override
+     * @throws HilosException When ownership or deletion fails
+     */
+    public function deleteUnlockedBaseInTransaction(): void
+    {
+        $this->ensureCanWrite(TruthSourceOperation::Remove);
+        if ($this->object->id === null) {
+            throw new ItemNotFoundForDeleteException('Name has no persisted id');
+        }
+        if ($this->object->locked || $this->object->localeId !== null) {
+            throw new ValidationException('Language removal can delete only unlocked base language names');
+        }
+        $this->deleteOne();
     }
 
     /** @throws HilosException When ownership or deletion fails */
