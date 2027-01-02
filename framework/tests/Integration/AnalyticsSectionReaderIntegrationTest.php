@@ -106,7 +106,7 @@ final class AnalyticsSectionReaderIntegrationTest extends AnalyticsVisitWriterIn
         self::failStagedVisitPass($first);
         self::assertVisitWithheld($reader->visit(1), AnalyticsVisitPublication::FAILED, AnalyticsVisitPublisher::FAILED);
 
-        self::complete(AnalyticsVisitPublisher::start($writer, 0));
+        self::complete(self::startCovered($writer, 0));
         $zero = $reader->visit(1);
         $publication = $zero->publication;
         self::assertNull($zero->visit);
@@ -117,10 +117,10 @@ final class AnalyticsSectionReaderIntegrationTest extends AnalyticsVisitWriterIn
         ]);
 
         self::loadVisitFacts('visit', self::visitTab('tab', 'empty', 0, 100));
-        self::complete(AnalyticsVisitPublisher::start($writer, 0));
+        self::complete(self::startCovered($writer, 0));
         $published = $reader->visit(1);
         self::assertNotNull($published->visit);
-        $replacement = AnalyticsVisitPublisher::start($writer, 60_100);
+        $replacement = self::startCovered($writer, 60_100);
         self::assertSame(AnalyticsVisitStep::More, $replacement->step());
         $during = $reader->visit(1);
         self::assertSame([AnalyticsVisitPublication::READY, AnalyticsVisitPublisher::BUILDING, 3], [
@@ -252,7 +252,7 @@ final class AnalyticsSectionReaderIntegrationTest extends AnalyticsVisitWriterIn
             self::visitActor(self::SECOND_ATTEMPT, 20),
         ]);
         $coverage = 60_100;
-        $pass = AnalyticsVisitPublisher::start($writer, $coverage);
+        $pass = self::startCovered($writer, $coverage);
         self::assertSame(AnalyticsVisitStep::More, $pass->step());
         $stagedGeneration = $pass->buildGeneration;
         $newBrowser = $this->session('other-browser', null, 0, 0, 'Windows NT 10.0 Edg/131.0');
@@ -398,7 +398,7 @@ final class AnalyticsSectionReaderIntegrationTest extends AnalyticsVisitWriterIn
         self::assertNull($waiting->counts);
         self::assertSame([[], null, null], [$waiting->visits, $waiting->total, $waiting->rowsBefore]);
 
-        self::complete(AnalyticsVisitPublisher::start(self::visitWriter(), 0));
+        self::complete(self::startCovered(self::visitWriter(), 0));
         $ready = self::visitWindow($reader, $filter, 20);
         self::assertSame([AnalyticsVisitPublication::READY, 0, 0, false, false], [
             $ready->publication?->state, $ready->publication?->throughInputId, $ready->publication?->coveredThroughTs,
@@ -429,7 +429,7 @@ final class AnalyticsSectionReaderIntegrationTest extends AnalyticsVisitWriterIn
             AnalyticsJournalRecord::userAction(self::FIRST_ATTEMPT, 'touch-cutoff', null, 'read', null, $asOf),
             self::visitActor(self::FIRST_ATTEMPT, $asOf, AnalyticsActionActorKind::Guest),
         ]);
-        self::complete(AnalyticsVisitPublisher::start(self::visitWriter(), $monday + AnalyticsPresenceCalculator::RECONNECT_WINDOW_MS + 10));
+        self::complete(self::startCovered(self::visitWriter(), $monday + AnalyticsPresenceCalculator::RECONNECT_WINDOW_MS + 10));
 
         $reader = new AnalyticsSectionReader();
         $hour = self::visitCalendar($weekStart, $sunday, $secondTwo, $asOf, AnalyticsPeriodFilter::THIS_HOUR, $zone);
@@ -487,13 +487,13 @@ final class AnalyticsSectionReaderIntegrationTest extends AnalyticsVisitWriterIn
             self::assertVisitPeriodTotals($without->counts, [null, [1, true], [2, true], [2, true]]);
             self::assertSame([[], null, null], [$without->visits, $without->total, $without->rowsBefore]);
 
-            self::complete(AnalyticsVisitPublisher::start($writer, 199));
+            self::complete(self::startCovered($writer, 199));
             $belowHour = self::visitWindow($reader, $filter, 300);
             self::assertSame([$cutoff, 199], [$belowHour->publication?->throughInputId, $belowHour->publication?->coveredThroughTs]);
             self::assertVisitPeriodTotals($belowHour->counts, [null, [1, true], [2, true], [2, true]]);
             self::assertSame([[], null, null], [$belowHour->visits, $belowHour->total, $belowHour->rowsBefore]);
 
-            self::complete(AnalyticsVisitPublisher::start($writer, 200));
+            self::complete(self::startCovered($writer, 200));
             $with = self::visitWindow($reader, $filter, 300);
             self::assertSame([$cutoff, 200, false], [
                 $with->publication?->throughInputId, $with->publication?->coveredThroughTs, $with->publication?->incomplete,

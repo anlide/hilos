@@ -1,0 +1,19 @@
+{
+    "format": 1,
+    "id": "20270101111806495239_HIL-2845_journal_progress",
+    "parts": [
+        {
+            "unit": "analytics",
+            "up": "analytics.sql",
+            "down": "analytics_down.sql",
+            "requires": [
+                {
+                    "changeId": "20261231100349422743_HIL-2844_visit_slice",
+                    "unit": "analytics"
+                }
+            ],
+            "afterStubUpSha256": "48f3d2e4d68bfeb6902ea82b0e243e708c82415d386de23f6c9a9339e53c22a3",
+            "afterStubDownSha256": "454359d94157619c7257363a789ecfa08d746d331343e7f076369761a701b1e6"
+        }
+    ]
+}

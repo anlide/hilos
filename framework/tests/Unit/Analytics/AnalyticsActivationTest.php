@@ -14,10 +14,14 @@ use Hilos\Core\Agent\Exception\InvalidCommandPayloadException;
 use Hilos\Core\Agent\Hilos\AbstractHilosAnalyticsAgent;
 use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Analytics\AnalyticsCommandConstants;
+use Hilos\Core\Analytics\AnalyticsJournalAgent;
+use Hilos\Core\Analytics\AnalyticsJournalAgentDaemon;
 use Hilos\Core\Analytics\AnalyticsSectionReader;
 use Hilos\Core\Analytics\AnalyticsSettingsCatalog;
 use Hilos\Core\Analytics\AnalyticsVisitsAgent;
 use Hilos\Core\Analytics\AnalyticsVisitsAgentDaemon;
+use Hilos\Core\Analytics\AnalyticsWriterAgent;
+use Hilos\Core\Analytics\AnalyticsWriterAgentDaemon;
 use Hilos\Core\Analytics\DTO\AnalyticsSessionlessRequestCommandData;
 use Hilos\Core\Analytics\DTO\AnalyticsSettingChangesCommandData;
 use Hilos\Core\Exception\InvalidFormatException;
@@ -121,17 +125,36 @@ final class AnalyticsActivationTest extends TestCase
         foreach ([HilosDbContext::analyticsVisitHolds, HilosDbContext::analyticsVisitUserTraces, HilosDbContext::analyticsVisitSlices] as $key) {
             self::assertSame([TruthSourceOperation::Add, TruthSourceOperation::Remove], AnalyticsVisitsAgent::OWNS_DB[$key]);
         }
-        $units = new FrameworkSchemaCatalog()->selectedUnits(Hilos::class);
-        self::assertNotContains('hilos_analytics_visit_slice', array_merge(...array_column($units, 'tables')));
+        $required = array_merge(...array_column(new FrameworkSchemaCatalog()->selectedUnits(Hilos::class), 'tables'));
+        self::assertNotContains('hilos_analytics_visit_slice', $required);
+        self::assertNotContains('hilos_analytics_journal_progress', $required);
         foreach (array_keys(AnalyticsVisitsAgent::OWNS_DB) as $key) {
             self::assertNotContains($key, $mounted);
         }
-        self::assertArrayNotHasKey(HilosAgentType::HILOS_ANALYTICS_VISITS, Hilos::AGENTS);
         self::assertArrayNotHasKey(HilosSignalConstants::ANALYTICS_VISITS_CHANGED, Hilos::getAgentSignalRoutes());
         self::assertArrayNotHasKey(HilosSignalConstants::ANALYTICS_VISITS_RESTORE_CHECKED, Hilos::getAgentSignalRoutes());
         $this->expectException(IncompleteFeatureActivationException::class);
         $this->expectExceptionMessage('AGENTS registers hilos_analytics_visits but HilosFeature::ANALYTICS is not declared in FEATURES');
         AnalyticsVisitsOnlyHilos::validateFeatureActivation();
+    }
+
+    /** The journal agent and the writer carry the proof of a journal into its table, so neither may run without the feature. */
+    public function testTheJournalAndItsWriterWithoutTheFeatureAreRefused(): void
+    {
+        foreach ([
+            'hilos_analytics_journal' => AnalyticsJournalOnlyHilos::class,
+            'hilos_analytics_writer' => AnalyticsWriterOnlyHilos::class,
+        ] as $agent => $facade) {
+            try {
+                $facade::validateFeatureActivation();
+                self::fail("Registration of {$agent} requires the Analytics feature");
+            } catch (IncompleteFeatureActivationException $exception) {
+                self::assertStringContainsString(
+                    "AGENTS registers {$agent} but HilosFeature::ANALYTICS is not declared in FEATURES",
+                    $exception->getMessage(),
+                );
+            }
+        }
     }
 
     /** @throws IncompleteFeatureActivationException When an undeclared section page is registered */
@@ -533,6 +556,28 @@ abstract class AnalyticsVisitsOnlyHilos extends Hilos
         AnalyticsVisitsAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => AnalyticsVisitsAgent::class,
             AgentRegistryKey::DAEMON => AnalyticsVisitsAgentDaemon::class,
+        ],
+    ];
+}
+
+/** The journal agent alone cannot activate analytics. */
+abstract class AnalyticsJournalOnlyHilos extends Hilos
+{
+    public const array AGENTS = [
+        AnalyticsJournalAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => AnalyticsJournalAgent::class,
+            AgentRegistryKey::DAEMON => AnalyticsJournalAgentDaemon::class,
+        ],
+    ];
+}
+
+/** The cluster writer alone cannot activate analytics. */
+abstract class AnalyticsWriterOnlyHilos extends Hilos
+{
+    public const array AGENTS = [
+        AnalyticsWriterAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => AnalyticsWriterAgent::class,
+            AgentRegistryKey::DAEMON => AnalyticsWriterAgentDaemon::class,
         ],
     ];
 }

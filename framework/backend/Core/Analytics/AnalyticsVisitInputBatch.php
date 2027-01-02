@@ -32,6 +32,9 @@ final class AnalyticsVisitInputBatch
     /** @var array<string, true> Attempt keys whose actor evidence changed */
     private array $actions = [];
 
+    /** @var bool Whether this file already holds the common lock */
+    private bool $guarded = false;
+
     /**
      * Takes the common lock until the caller's primary transaction ends, restoring the row after a purge.
      *
@@ -44,6 +47,19 @@ final class AnalyticsVisitInputBatch
             [self::GUARD_ID],
             index: DatabaseConnectionDefaults::PRIMARY_INDEX,
         );
+    }
+
+    /**
+     * Takes the common lock once for the staged file, before a number of its visit input or of its loss is given out.
+     *
+     * @throws DatabaseException When the guard cannot be acquired
+     */
+    public function holdGuard(): void
+    {
+        if (!$this->guarded) {
+            self::lockGuard();
+            $this->guarded = true;
+        }
     }
 
     /**
@@ -149,9 +165,7 @@ final class AnalyticsVisitInputBatch
      */
     private function add(string $kind, ?int $sessionId = null, ?int $targetId = null, ?int $runEndId = null): void
     {
-        if ($this->rows === []) {
-            self::lockGuard();
-        }
+        $this->holdGuard();
         $this->rows["$kind:$sessionId:$targetId:$runEndId"] = [$kind, $sessionId, $targetId, $runEndId];
     }
 

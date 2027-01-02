@@ -67,9 +67,10 @@ class AnalyticsVisitHeadActions extends DbActions
     /**
      * @param int $cutoffId Last accepted mark of the whole pass
      * @param ?int $coveredThroughTs Independent proof of time coverage
+     * @param int $throughLossId Highest loss counted by the pass, 0 without losses
      * @throws HilosException When the switch is refused or fails
      */
-    public function publish(int $cutoffId, ?int $coveredThroughTs): void
+    public function publish(int $cutoffId, ?int $coveredThroughTs, int $throughLossId): void
     {
         $this->ensureCanWrite();
         $head = $this->object;
@@ -77,6 +78,7 @@ class AnalyticsVisitHeadActions extends DbActions
         $head->publishedAttempt = $head->attempt;
         $head->throughInputId = $cutoffId;
         $head->coveredThroughTs = $coveredThroughTs;
+        $head->throughLossId = $throughLossId;
         $head->phase = AnalyticsVisitPublisher::READY;
         $head->sync();
     }

@@ -32,6 +32,7 @@ use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Hilos;
 use Hilos\Runtime\State\Item\HilosClusterNode;
+use Hilos\Runtime\View\Context\RtContext;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 
 require_once __DIR__ . '/AnalyticsWsConnectionReaderIntegrationTest.php';
@@ -43,6 +44,13 @@ abstract class AnalyticsVisitWriterIntegrationTestCase extends AnalyticsSchemaIn
     protected const string WRITER = 'test-visit-writer';
     protected const string MASTER = '1234567890abcdef';
     protected const string NEXT_MASTER = 'abcdef1234567890';
+    protected const string JOURNAL_NODE = 'west';
+
+    /** @var ?RtContext Runtime the test had before a case asked for a node register */
+    private static ?RtContext $rtBeforeRegister = null;
+
+    /** @var bool Whether a case installed its own register */
+    private static bool $hasOwnRegister = false;
 
     private ?HilosDbContext $previousDb;
     private ?ClusterContext $previousCluster;
@@ -84,6 +92,11 @@ abstract class AnalyticsVisitWriterIntegrationTestCase extends AnalyticsSchemaIn
     protected function tearDown(): void
     {
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        if (self::$hasOwnRegister) {
+            Hilos::$rt = self::$rtBeforeRegister;
+            self::$rtBeforeRegister = null;
+            self::$hasOwnRegister = false;
+        }
         ExecutionContext::setCurrentAgentId($this->previousAgent);
         TruthSourceRegistry::unregisterAgent(self::WRITER);
         Hilos::$db = $this->previousDb;
@@ -114,6 +127,65 @@ abstract class AnalyticsVisitWriterIntegrationTestCase extends AnalyticsSchemaIn
     protected static function writer(int $sequence = 1): AnalyticsVisitAuthority
     {
         return self::install(new AnalyticsVisitStart(new PlacementId('west', 1, 1), $sequence, self::MASTER));
+    }
+
+    /**
+     * Stores the proof of the one required node, as the analytics writer would, and starts a pass over it.
+     *
+     * @param AnalyticsVisitAuthority $owner Installed writer
+     * @param ?int $coveredThroughTs Moment the journal of the node is proven through, null for a node that has proven nothing
+     * @param int $ruleVersion Definition the pass implements
+     * @return AnalyticsVisitPublisher Pass whose snapshot saw that proof
+     */
+    protected static function startCovered(
+        AnalyticsVisitAuthority $owner, ?int $coveredThroughTs, int $ruleVersion = AnalyticsVisitPublisher::RULE_VERSION,
+    ): AnalyticsVisitPublisher {
+        self::proveJournal($coveredThroughTs);
+        return AnalyticsVisitPublisher::start($owner, $ruleVersion);
+    }
+
+    /**
+     * Keeps the node in the register until the test ends: a pass asks the register again at its switch.
+     *
+     * @param string $node Node to require from here on, with whatever proof the database holds for it
+     */
+    protected static function requireNode(string $node = self::JOURNAL_NODE): void
+    {
+        if (!Hilos::$rt instanceof WsConnectionReaderTestRtContext) {
+            self::$rtBeforeRegister = Hilos::$rt;
+            self::$hasOwnRegister = true;
+            Hilos::$rt = new WsConnectionReaderTestRtContext();
+            Hilos::$rt->configure();
+            Hilos::$rt->mountFeatureRuntime([]);
+        }
+        if ((Hilos::$rt->hilosClusterNodes[$node] ?? null) === null) {
+            RtTruthSourceRegistry::registerDaemon(HilosClusterNode::RT_COLLECTION);
+            try {
+                ExecutionContext::run(new ExecutionFrame(), static fn () => Hilos::$rt->hilosClusterNodes->actions->publish(
+                    $node, 'Node ' . $node, NodeRole::Master->value, [], null, true, 1.0,
+                ));
+            } finally {
+                RtTruthSourceRegistry::unregisterDaemon(HilosClusterNode::RT_COLLECTION);
+            }
+        }
+    }
+
+    /**
+     * Requires the node and stores what its journal is proven through.
+     *
+     * @param ?int $coveredThroughTs Moment to store as proven, null for a row without a proof
+     * @param string $node Required node of the journal
+     */
+    protected static function proveJournal(?int $coveredThroughTs, string $node = self::JOURNAL_NODE): void
+    {
+        self::requireNode($node);
+        Database::sql(
+            'INSERT INTO `hilos_analytics_journal_progress` (`node_id`, `watch_key`, `covered_through_ts`, `confirmed_ts`, `quiet`)
+             VALUES (?, ?, ?, ?, 0)
+             ON DUPLICATE KEY UPDATE `covered_through_ts` = VALUES(`covered_through_ts`), `confirmed_ts` = VALUES(`confirmed_ts`)',
+            [$node, 'test-exchange', $coveredThroughTs, $coveredThroughTs],
+            index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+        );
     }
 
     /**

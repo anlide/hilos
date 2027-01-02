@@ -76,6 +76,7 @@ use Hilos\Core\Analytics\AnalyticsWriterAgent;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalLoadedSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalPortionSignalData;
+use Hilos\Core\Analytics\DTO\AnalyticsJournalProgressSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadySignalData;
 use Hilos\Core\Group\DTO\TranslatedGroupSignalData;
@@ -3557,8 +3558,9 @@ final class HilosSignalConstants
      * {@see AnalyticsWriterAgent} → the {@see AnalyticsJournalAgent} of a named node: a portion of a ready file (HIL-1154).
      *
      * Asks for the next portion of whole lines from the offset, or with no file named for the
-     * oldest ready file of that node. Carried by {@see AnalyticsJournalReadSignalData}; its node
-     * id is the {@see AgentSignalConfigKey::NODE_FIELD} the read is routed by.
+     * oldest ready file of that node. A key it carries becomes the journal's current exchange
+     * (HIL-2845). Carried by {@see AnalyticsJournalReadSignalData}; its node id is the
+     * {@see AgentSignalConfigKey::NODE_FIELD} the read is routed by.
      */
     public const string ANALYTICS_JOURNAL_READ = 'analytics_journal_read';
 
@@ -3575,18 +3577,30 @@ final class HilosSignalConstants
      * {@see AnalyticsWriterAgent} → the {@see AnalyticsJournalAgent} of a named node: this file is in the database (HIL-1154).
      *
      * The journal agent deletes the ready file; a second confirmation of the same file is no
-     * error. Carried by {@see AnalyticsJournalLoadedSignalData}, routed by its node id like the read.
+     * error, and one from another exchange leaves the file where it is. Carried by
+     * {@see AnalyticsJournalLoadedSignalData}, routed by its node id like the read.
      */
     public const string ANALYTICS_JOURNAL_LOADED = 'analytics_journal_loaded';
 
     /**
-     * {@see AnalyticsJournalAgent} of a node → {@see AnalyticsWriterAgent}: a ready file exists (HIL-1155).
+     * {@see AnalyticsJournalAgent} of a node → {@see AnalyticsWriterAgent}: come and read this node (HIL-1155).
      *
-     * Sent at rotation and after a start that finds ready files. The notice is neither acknowledged
-     * nor repeated: writer start, node return or a later rotation covers a lost notice. Carried by
-     * {@see AnalyticsJournalReadySignalData}.
+     * Sent at rotation and after a start that finds ready files. It is not acknowledged. The
+     * journal repeats it, after a pause without a frame from the writer, while it has no key to
+     * report its progress under or a checkpoint still waits for receipts (HIL-2845), so the notice
+     * also comes from a node without ready files. Carried by {@see AnalyticsJournalReadySignalData}.
      */
     public const string ANALYTICS_JOURNAL_READY = 'analytics_journal_ready';
+
+    /**
+     * {@see AnalyticsJournalAgent} of a node → {@see AnalyticsWriterAgent}: accepted up to this moment, and loaded (HIL-2845).
+     *
+     * Everything the journal had accepted when it took the checkpoint at its own time is in the
+     * database: at once when the journal was empty, otherwise after the last receipt of the files
+     * it held. A lost report is replaced by that of the next checkpoint. Carried by
+     * {@see AnalyticsJournalProgressSignalData}, which names the exchange it belongs to.
+     */
+    public const string ANALYTICS_JOURNAL_PROGRESS = 'analytics_journal_progress';
 
     /** The journal writer has committed new input for the visits singleton. */
     public const string ANALYTICS_VISITS_CHANGED = 'analytics_visits_changed';

@@ -15,8 +15,8 @@ use Hilos\Core\Router\SignalDataInterface;
  *
  * Three answers share the shape. A portion: whole lines from {@see self::$offset}, the offset to
  * ask next, and whether the file ends with them. A file that is gone - deleted after an earlier
- * confirmation, or thrown away under a freeze - says {@see self::$gone}. No ready file at all is
- * an empty {@see self::$file}.
+ * confirmation, thrown away under a freeze, or vanished without a receipt - says {@see self::$gone};
+ * the writer tells a loaded one by its receipt. No ready file at all is an empty {@see self::$file}.
  */
 final class AnalyticsJournalPortionSignalData extends BaseDTO implements SignalDataInterface
 {

@@ -4,16 +4,26 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Cluster\NodeRole;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Analytics\AnalyticsCollector;
+use Hilos\Core\Analytics\AnalyticsJournalAgent;
+use Hilos\Core\Analytics\AnalyticsJournalDirectory;
+use Hilos\Core\Analytics\AnalyticsJournalProgress;
 use Hilos\Core\Analytics\AnalyticsLossReason;
+use Hilos\Core\Analytics\AnalyticsSettingsCatalog;
+use Hilos\Core\Analytics\AnalyticsWriterAgent;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
+use Hilos\Core\Analytics\DTO\AnalyticsJournalProgressSignalData;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Database\Database;
 use Hilos\Database\Exception\DatabaseException;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\Runtime\State\Item\HilosClusterNode;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
@@ -25,6 +35,9 @@ use PHPUnit\Framework\Attributes\DataProvider;
  * reconnect. A worker keeps its live session keys, whose descriptions travel with every
  * later batch. Each case replaces the schema under a running collector and loads its new
  * records through a fresh writer, so no stale row number can label a fact after restore.
+ *
+ * One case plays the node's journal and the writer themselves: what the journal had proven for the
+ * replaced database proves nothing for the one in its place (HIL-2845).
  */
 final class AnalyticsDatabaseSwapIntegrationTest extends AnalyticsSchemaIntegrationTestCase
 {
@@ -49,12 +62,25 @@ final class AnalyticsDatabaseSwapIntegrationTest extends AnalyticsSchemaIntegrat
     /** Pause between an agent's stop under the freeze and the resume, so the two moments read apart */
     private const int HELD_SPAN_MICROSECONDS = 50_000;
 
+    /** Key of the exchange the archived database remembers */
+    private const string ARCHIVED_KEY = '0123456789abcdef0123456789abcdef';
+
+    /** @var ?string Journal directory of the case that runs the journal itself, null elsewhere */
+    private ?string $journalPath = null;
+
     /**
      * @throws DatabaseException When the stub schema cannot be dropped
      */
     protected function tearDown(): void
     {
         Hilos::$rt = null;
+        if ($this->journalPath !== null) {
+            RtTruthSourceRegistry::unregisterDaemon(HilosClusterNode::RT_COLLECTION);
+            foreach (array_diff((array)scandir($this->journalPath), ['.', '..']) as $entry) {
+                unlink($this->journalPath . '/' . $entry);
+            }
+            rmdir($this->journalPath);
+        }
 
         parent::tearDown();
     }
@@ -296,6 +322,155 @@ final class AnalyticsDatabaseSwapIntegrationTest extends AnalyticsSchemaIntegrat
     }
 
     /**
+     * A restore stops the journal and the writer and puts an older database in place. The boundary of
+     * that database stands; a report on its way from before the freeze, and one under the key the
+     * archive remembers, move nothing. The journal proves the rest anew, its discarded event counted.
+     *
+     * Steps are counted from the real moment, because the journal stamps a batch by the real clock.
+     *
+     * @throws HilosException When a frame cannot be handled or the schema rebuilt
+     */
+    public function testWhatWasProvenForTheReplacedDatabaseMovesNothingInTheRestoredOne(): void
+    {
+        $node = HilosClusterNode::STANDALONE_NODE_ID;
+        $this->journalPath = sys_get_temp_dir() . '/hilos-analytics-swap-' . bin2hex(random_bytes(6));
+        RtTruthSourceRegistry::registerDaemon(HilosClusterNode::RT_COLLECTION);
+        $this->mountNode();
+        $now = $this->nowMs();
+        $collector = new AnalyticsCollector();
+        $collector->openWorkerSession(self::WORKER_INDEX, false);
+
+        // One file goes the whole way, and the cut that waited for it becomes the proven moment.
+        [$journal, $writer] = [$this->startedJournal(), $this->startedWriter()];
+        $collector->logWorkerSystemSignal(self::SIGNAL_NAME, null);
+        $collector->flush();
+        $writer->step($now);
+        $this->exchange($journal, $writer);
+        $journal->step($now + 1);
+        $journal->step($now + AnalyticsJournalDirectory::ROTATE_AGE_MS * 2);
+        $this->exchange($journal, $writer);
+        $this->assertNull(AnalyticsJournalProgress::capture()->coveredThroughTs);
+        $writer->step($now + AnalyticsJournalDirectory::ROTATE_AGE_MS * 2);
+        $this->exchange($journal, $writer);
+        $this->assertSame($now + 1, AnalyticsJournalProgress::capture()->coveredThroughTs);
+        $this->assertCount(1, $this->rowsOf('SELECT `id` FROM `hilos_analytics_worker_system_signal`'));
+
+        // The empty journal proves one moment more; the freeze comes before the writer hears of it.
+        $beforeFreeze = $now + AnalyticsJournalDirectory::ROTATE_AGE_MS * 4;
+        $journal->step($beforeFreeze);
+        $late = Hilos::$sr?->getNextQueuedSignal()?->data;
+        $this->assertInstanceOf(AgentSignalData::class, $late);
+        $this->assertInstanceOf(AnalyticsJournalProgressSignalData::class, $late->data);
+        $this->assertSame($beforeFreeze, $late->data->throughTs);
+        $collector->logWorkerSystemSignal(self::SIGNAL_NAME, null);
+        $collector->flush();
+        $this->exchange($journal, $writer);
+        $this->mountNode(ProtectedModeRuntime::PHASE_ACTIVE);
+        $journal->onStop();
+        $writer->onStop();
+
+        $this->rebuildAnalyticsSchema();
+        Database::sql(
+            'INSERT INTO `hilos_analytics_journal_progress` (`node_id`, `watch_key`, `covered_through_ts`, `confirmed_ts`, `quiet`)
+             VALUES (?, ?, ?, ?, 1)',
+            [$node, self::ARCHIVED_KEY, $now - 1, $now],
+        );
+        $this->mountNode();
+
+        $writer = $this->startedWriter();
+        $writer->step($beforeFreeze);
+        foreach ([$late, new AgentSignalData(new AnalyticsJournalProgressSignalData($node, self::ARCHIVED_KEY, $beforeFreeze, true))] as $report) {
+            $writer->onSignalAgent($report, self::AGENT_TYPE, HilosSignalConstants::ANALYTICS_JOURNAL_PROGRESS);
+            $this->assertSame($now - 1, AnalyticsJournalProgress::capture()->coveredThroughTs);
+        }
+
+        $journal = $this->startedJournal();
+        $this->exchange($journal, $writer);
+        $writer->step($beforeFreeze);
+        $this->exchange($journal, $writer);
+        $this->assertSame($now - 1, AnalyticsJournalProgress::capture()->coveredThroughTs);
+        $this->assertSame(
+            [['reason' => AnalyticsLossReason::RESTORE->value, 'event_count' => 1]],
+            array_map(
+                static fn(array $row): array => ['reason' => $row['reason'], 'event_count' => (int)$row['event_count']],
+                $this->rowsOf('SELECT `reason`, `event_count` FROM `hilos_analytics_loss`'),
+            ),
+        );
+        $journal->step($beforeFreeze + 1);
+        $this->exchange($journal, $writer);
+        $progress = AnalyticsJournalProgress::capture();
+        $this->assertSame($beforeFreeze + 1, $progress->coveredThroughTs);
+        $this->assertTrue($progress->nodes[0]->quiet);
+    }
+
+    /**
+     * Mounts a register with this node alone and, for a freeze, its row in the given phase.
+     *
+     * @param ?string $phase Freeze phase, or null without a freeze
+     */
+    private function mountNode(?string $phase = null): void
+    {
+        Hilos::$rt = new AnalyticsDatabaseSwapTestRtContext();
+        Hilos::$rt->mountFeatureRuntime([]);
+        if ($phase !== null) {
+            Hilos::$rt->mountFeatureItem(ProtectedModeRuntime::RT_ITEM, $this->freezeRow($phase, null));
+        }
+        Hilos::$rt->hilosClusterNodes->actions->publish(
+            HilosClusterNode::STANDALONE_NODE_ID, 'Node under restore', NodeRole::Master->value, [], null, true, 1.0,
+        );
+    }
+
+    /**
+     * @return AnalyticsJournalAgent Journal of this node over the directory of the case
+     * @throws HilosException When the journal cannot be opened
+     */
+    private function startedJournal(): AnalyticsJournalAgent
+    {
+        $journal = new AnalyticsJournalAgent();
+        $journal->openJournal(
+            new AnalyticsJournalDirectory((string)$this->journalPath, HilosClusterNode::STANDALONE_NODE_ID),
+            HilosClusterNode::STANDALONE_NODE_ID,
+            AnalyticsSettingsCatalog::DEFAULT_JOURNAL_MAX_BYTES,
+        );
+
+        return $journal;
+    }
+
+    /**
+     * @return AnalyticsWriterAgent Writer with nothing in its memory
+     */
+    private function startedWriter(): AnalyticsWriterAgent
+    {
+        $writer = new AnalyticsWriterAgent();
+        $writer->onStart();
+
+        return $writer;
+    }
+
+    /**
+     * Carries every queued frame between the journal and the writer until both are silent.
+     *
+     * @param AnalyticsJournalAgent $journal Journal of the node
+     * @param AnalyticsWriterAgent $writer Writer of the cluster
+     * @throws HilosException When a frame cannot be handled
+     */
+    private function exchange(AnalyticsJournalAgent $journal, AnalyticsWriterAgent $writer): void
+    {
+        while (($signal = Hilos::$sr?->getNextQueuedSignal()) !== null) {
+            $name = $signal->signalName->getName();
+            $receiver = match (true) {
+                isset(AnalyticsJournalAgent::AGENT_SIGNALS[$name]) => $journal,
+                isset(AnalyticsWriterAgent::AGENT_SIGNALS[$name]) => $writer,
+                default => null,
+            };
+            if ($receiver !== null) {
+                $this->assertInstanceOf(AgentSignalData::class, $signal->data);
+                $receiver->onSignalAgent($signal->data, self::AGENT_TYPE, $name);
+            }
+        }
+    }
+
+    /**
      * Mounts this node's freeze row in the phase the case needs.
      *
      * Built through the deserialization path an inbound RT sync uses, as the protected-mode
@@ -305,6 +480,17 @@ final class AnalyticsDatabaseSwapIntegrationTest extends AnalyticsSchemaIntegrat
      * @param ?string $entryMode Entry variant, inferred for legacy rows when null
      */
     private function freeze(string $phase, ?string $entryMode = null): void
+    {
+        Hilos::$rt = new AnalyticsDatabaseSwapTestRtContext();
+        Hilos::$rt->mountFeatureItem(ProtectedModeRuntime::RT_ITEM, $this->freezeRow($phase, $entryMode));
+    }
+
+    /**
+     * @param string $phase Freeze phase of the row
+     * @param ?string $entryMode Entry variant, inferred for legacy rows when null
+     * @return ProtectedModeRuntime The freeze row
+     */
+    private function freezeRow(string $phase, ?string $entryMode): ProtectedModeRuntime
     {
         $row = [
             ProtectedModeRuntime::phase => $phase,
@@ -319,8 +505,7 @@ final class AnalyticsDatabaseSwapIntegrationTest extends AnalyticsSchemaIntegrat
             $row[ProtectedModeRuntime::entryMode] = $entryMode;
         }
 
-        Hilos::$rt = new AnalyticsDatabaseSwapTestRtContext();
-        Hilos::$rt->mountFeatureItem(ProtectedModeRuntime::RT_ITEM, ProtectedModeRuntime::fromRow($row));
+        return ProtectedModeRuntime::fromRow($row);
     }
 
     /**

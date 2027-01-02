@@ -314,6 +314,7 @@ final class AnalyticsVisitInputIntegrationTest extends AnalyticsSchemaIntegratio
         $store->beginStaging();
         try {
             $store->insertLoss(self::NODE, AnalyticsLossReason::RESTORE->value, 1, 10, 20);
+            $this->assertGuardLocked();
             $store->insertPersonEvent($event);
             $store->markFileLoaded(self::NODE, 'race', 2, 150);
             self::fail('The duplicate receipt must abort the losing load');

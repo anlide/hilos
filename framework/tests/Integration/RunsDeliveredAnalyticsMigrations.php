@@ -12,6 +12,7 @@ use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Migration;
 use Hilos\Database\Migration\FrameworkMigrationCatalog;
 use Hilos\Database\Migration\FrameworkMigrationPart;
+use Hilos\Database\Migration\FrameworkSchemaCatalog;
 use Hilos\Database\MigrationSqlReader;
 use Hilos\Fs\FsPath;
 use Hilos\Hilos;
@@ -86,10 +87,29 @@ trait RunsDeliveredAnalyticsMigrations
         $this->runScript(dirname(__DIR__, 3) . '/demo/tasks/backend/Database/Migration/Schema/048_create_hilos_analytics.sql');
     }
 
+    /** Builds the clean tables as of one change: the current stub with every later change undone, newest first. */
+    private function createCleanTablesThrough(FrameworkMigrationCatalog $catalog, string $change): void
+    {
+        $this->runScript(new FrameworkSchemaCatalog()->unit(FrameworkSchemaCatalog::ANALYTICS)->upPath);
+        foreach (array_reverse($catalog->partsForUnits([FrameworkSchemaCatalog::ANALYTICS])) as $part) {
+            if ($part->changeId === $change) {
+                return;
+            }
+            $this->runSql($part->downSql);
+        }
+        $this->fail("The analytics schema has no change {$change}");
+    }
+
     /** Runs every statement of one SQL file on the current connection. */
     private function runScript(string $path): void
     {
-        foreach (MigrationSqlReader::statements(FsPath::read($path)) as $statement) {
+        $this->runSql(FsPath::read($path));
+    }
+
+    /** Runs every statement of one SQL text on the current connection. */
+    private function runSql(string $sql): void
+    {
+        foreach (MigrationSqlReader::statements($sql) as $statement) {
             Database::sql($statement);
         }
     }

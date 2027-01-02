@@ -496,6 +496,12 @@ final class MomentColumnsTest extends TestCase
         self::assertSame([], $moments['hilos_analytics_visit_input']);
         self::assertSame(AnonymizationStrategy::PURGE, FrameworkTablesWithoutEntity::pii()['hilos_analytics_visit_input']);
         self::assertSame([], FrameworkTablesWithoutEntity::piiNotPersonal()['hilos_analytics_visit_input']);
+        self::assertEquals([
+            'covered_through_ts' => new MomentColumn('covered_through_ts', true, false),
+            'confirmed_ts' => new MomentColumn('confirmed_ts', true, false),
+        ], $moments['hilos_analytics_journal_progress']);
+        self::assertSame(AnonymizationStrategy::PURGE, FrameworkTablesWithoutEntity::pii()['hilos_analytics_journal_progress']);
+        self::assertSame([], FrameworkTablesWithoutEntity::piiNotPersonal()['hilos_analytics_journal_progress']);
         foreach ([AnalyticsVisitAnchor::class, AnalyticsVisitHold::class] as $entity) {
             self::assertArrayNotHasKey($entity::_table, $moments);
             self::assertEquals([

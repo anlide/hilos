@@ -12,10 +12,14 @@ use Hilos\Database\DatabaseException;
 use Hilos\Database\DatabaseNames;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\Runtime\Exception\Rt\RtCollectionNotReadableException;
 use Throwable;
 
 /**
  * Fixed input bounds for one pass. Each generator owns its cursors and holds no database transaction.
+ *
+ * The last visit input, the last loss and the proof of the journals come from one PRIMARY snapshot.
+ * Both numbers only order what was committed: neither says anything about time.
  */
 final readonly class AnalyticsVisitInput
 {
@@ -28,6 +32,8 @@ final readonly class AnalyticsVisitInput
      * @param ?int $throughSessionId Upper bound for a full walk, null for incremental work
      * @param int $throughConnectionId Last connection eligible for launch expansion
      * @param bool $hasPublishedBasis Whether the accepted cutoff comes from a usable previous marker
+     * @param int $throughLossId Last committed loss at capture, zero without losses
+     * @param AnalyticsJournalProgress $progress Required nodes and their proof at capture
      */
     private function __construct(
         public int $throughInputId,
@@ -35,20 +41,26 @@ final readonly class AnalyticsVisitInput
         public ?int $throughSessionId,
         private int $throughConnectionId,
         public bool $hasPublishedBasis,
+        public int $throughLossId,
+        public AnalyticsJournalProgress $progress,
     ) {
     }
 
     /**
+     * The writer stores a node's proof after the files it covers were committed, so a snapshot that
+     * shows the proof shows their input and losses too: the data is seen before the boundary over it.
+     *
      * @param ?int $throughInputId Accepted cutoff, null for a full rebuild including pre-migration sessions
-     * @param bool $full Whether to revisit all input despite an accepted cutoff
      * @return self Bounds from one primary snapshot
      * @throws Throwable When the snapshot or a read fails
      */
-    public static function capture(?int $throughInputId, bool $full = false): self
+    public static function capture(?int $throughInputId): self
     {
-        return Database::readSnapshot(DatabaseNames::PRIMARY, static function () use ($throughInputId, $full): self {
+        return Database::readSnapshot(DatabaseNames::PRIMARY, static function () use ($throughInputId): self {
             $cutoff = self::latestId();
-            $walkAll = $full || $throughInputId === null;
+            $lastLoss = self::latestLossId();
+            $progress = AnalyticsJournalProgress::capture();
+            $walkAll = $throughInputId === null;
             $upper = $walkAll ? (int)Database::sql(
                 'SELECT MAX(`id`) AS last_id FROM `hilos_analytics_browser_session`',
                 index: DatabaseConnectionDefaults::PRIMARY_INDEX,
@@ -59,8 +71,22 @@ final readonly class AnalyticsVisitInput
                 index: DatabaseConnectionDefaults::PRIMARY_INDEX,
             )->field('last_id');
 
-            return new self($walkAll ? 0 : $throughInputId, $cutoff, $upper, $lastConnection, $throughInputId !== null);
+            return new self(
+                $walkAll ? 0 : $throughInputId, $cutoff, $upper, $lastConnection, $throughInputId !== null, $lastLoss, $progress,
+            );
         });
+    }
+
+    /**
+     * @return int Highest visible loss id in the caller's reading, zero for an empty table
+     * @throws DatabaseException When the primary read fails
+     */
+    public static function latestLossId(): int
+    {
+        return (int)Database::sql(
+            'SELECT MAX(`id`) AS last_id FROM `hilos_analytics_loss`',
+            index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+        )->field('last_id');
     }
 
     /**
@@ -219,6 +245,21 @@ final readonly class AnalyticsVisitInput
             [AnalyticsVisitInputBatch::MOVE, AnalyticsVisitInputBatch::MERGE, max(AnalyticsVisitInputBatch::GUARD_ID, $this->cutoffId)],
             index: DatabaseConnectionDefaults::PRIMARY_INDEX,
         )->row() !== null;
+    }
+
+    /**
+     * Use a current read for the same reason: the register and the stored rows are asked as they are
+     * now, so a node that joined after the capture counts, proven or not.
+     *
+     * @param int $coveredThroughTs Moment this pass is about to publish as newly proven
+     * @return bool Whether every node required now is still proven through that moment
+     * @throws DatabaseException When the check fails
+     * @throws RtCollectionNotReadableException When this process does not read the node register
+     */
+    public function isStillCovered(int $coveredThroughTs): bool
+    {
+        $proven = AnalyticsJournalProgress::capture(current: true)->coveredThroughTs;
+        return $proven !== null && $proven >= $coveredThroughTs;
     }
 
     /**

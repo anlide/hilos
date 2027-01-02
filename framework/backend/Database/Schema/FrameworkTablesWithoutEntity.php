@@ -7,6 +7,8 @@ namespace Hilos\Database\Schema;
 use Hilos\AdminViewMode\AdminViewModeLatchTable;
 use Hilos\AdminViewMode\AdminViewModeStartup;
 use Hilos\Backup\Anonymization\AnonymizationStrategy;
+use Hilos\Core\Analytics\AnalyticsJournalProgress;
+use Hilos\Core\Analytics\AnalyticsWriterAgent;
 use Hilos\Database\DatabaseMarker;
 use Hilos\Database\Migration;
 use Hilos\Database\MigrationClaim;
@@ -29,7 +31,7 @@ use Hilos\Database\MigrationClaim;
  *   a daemon ({@see AdminViewModeStartup}), before any agent exists.
  *   **`hilos_database_marker`** is created there as well, and is written by the start of a
  *   daemon in a cluster ({@see DatabaseMarker}), before the peer port opens.
- * - **Analytics sources** include raw facts, their dictionaries and visit input marks.
+ * - **Analytics sources** include raw facts, their dictionaries, visit input marks and journal progress.
  *   The visit result tables have Entities. AnalyticsTables joins both groups for installation.
  *
  * Names are spelled out one by one, never matched by a `hilos_analytics_*` prefix: a
@@ -43,6 +45,13 @@ use Hilos\Database\MigrationClaim;
 final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
 {
     public const string VISIT_INPUT = 'hilos_analytics_visit_input';
+
+    /**
+     * One row per node: the inclusive moment its journals are confirmed loaded through and when that reached the database.
+     *
+     * Written by {@see AnalyticsWriterAgent} alone, read through {@see AnalyticsJournalProgress}.
+     */
+    public const string JOURNAL_PROGRESS = 'hilos_analytics_journal_progress';
 
     /**
      * Returns the framework tables that no Entity maps, in the form the audit subtracts.
@@ -97,6 +106,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
             'hilos_analytics_setting_change' => ['changed_ts'],
             'hilos_analytics_ws_run_end' => ['ended_by_ts'],
             self::VISIT_INPUT => [],
+            self::JOURNAL_PROGRESS => ['covered_through_ts', 'confirmed_ts'],
             MigrationClaim::TABLE => ['claimed_at'],
             AdminViewModeLatchTable::TABLE => ['closed_at'],
             DatabaseMarker::TABLE => ['written_at'],
@@ -212,6 +222,9 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
             'hilos_analytics_setting_change' => [],
             'hilos_analytics_ws_run_end' => [],
             self::VISIT_INPUT => AnonymizationStrategy::PURGE,
+            // Nothing here names a person. An anonymized copy has lost the input these boundaries were proven for,
+            // so no confirmation survives to vouch for it.
+            self::JOURNAL_PROGRESS => AnonymizationStrategy::PURGE,
         ];
     }
 
@@ -397,6 +410,7 @@ final class FrameworkTablesWithoutEntity implements TablesWithoutEntityProvider
             // The same verdict as the connection's: a machine, the random name of one launch and a service moment.
             'hilos_analytics_ws_run_end' => ['id', 'node_id', 'run_key', 'ended_by_ts'],
             self::VISIT_INPUT => [],
+            self::JOURNAL_PROGRESS => [],
         ];
     }
 }

@@ -471,7 +471,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         Database::sql('INSERT INTO hilos_analytics_visit_input (kind, browser_session_id, target_session_id) VALUES (?, 4, 5)',
             [AnalyticsVisitInputBatch::MOVE]);
 
-        $pass = AnalyticsVisitPublisher::start($writer, 70_000);
+        $pass = self::startCovered($writer, 70_000);
         $versions = Hilos::$db->analyticsVisitSnapshots;
         self::assertSame(AnalyticsVisitStep::More, $pass->step());
         $published = $versions->forSession(4, $before->fromGeneration);
@@ -507,7 +507,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         self::assertSame([], self::sliceRows($before->id));
         self::assertSame($expected, self::sliceRows($staged->id));
         Database::sql("INSERT INTO hilos_analytics_visit_input (kind, browser_session_id) VALUES ('session', 4)");
-        self::complete(AnalyticsVisitPublisher::start($writer, 70_000));
+        self::complete(self::startCovered($writer, 70_000));
         $repeat = $reader->read()->snapshots[4];
         self::assertSame([count($expected), self::rowsAtSnapshot($expected, $repeat->id)], [$repeat->cubeSliceCount, self::sliceRows($repeat->id)]);
     }
@@ -524,7 +524,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         Database::sql('DELETE FROM hilos_analytics_visit_hold WHERE snapshot_id = 14');
         Database::sql("INSERT INTO hilos_analytics_visit_hold (snapshot_id, visit_no, participant_kind, connection_id, started_ts, last_present_ts)
             VALUES (14, 43, 'guest', 19, 80, 110), (14, 43, 'guest', 20, 110, 140)");
-        self::complete(AnalyticsVisitPublisher::start($writer, 70_000));
+        self::complete(self::startCovered($writer, 70_000));
         $source = $reader->read()->snapshots[4];
         self::assertSame([2, [
             [$source->id, 1, 80, 80, 140, 'unknown', 'undecided', null, null, null, true],
@@ -543,7 +543,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
             VALUES (19, 5, 'inside-first', 'west', 90, 100), (20, 6, 'inside-second', 'west', 120, 130)");
         Database::sql("INSERT INTO hilos_analytics_visit_input (kind, browser_session_id, target_session_id)
             VALUES ('move', 4, 5), ('move', 4, 6)");
-        $pass = AnalyticsVisitPublisher::start($writer, 70_000);
+        $pass = self::startCovered($writer, 70_000);
         self::assertSame(AnalyticsVisitStep::More, $pass->step());
         $versions = Hilos::$db->analyticsVisitSnapshots;
         self::assertNull($versions->marker($pass->buildGeneration));
@@ -583,11 +583,11 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         }
         $published = $reader->read();
         self::assertSame([44, 45], [$published->records[5][0]->visitNo, $published->records[6][0]->visitNo]);
-        self::complete(AnalyticsVisitPublisher::start($writer, 70_000), false);
+        self::complete(self::startCovered($writer, 70_000), false);
         self::assertSame($expected, self::sliceRows($reader->read()->snapshots[4]->id));
         Database::sql("INSERT INTO hilos_analytics_visit_input (kind, browser_session_id)
             VALUES ('session', 4), ('session', 5), ('session', 6)");
-        self::complete(AnalyticsVisitPublisher::start($writer, 70_000));
+        self::complete(self::startCovered($writer, 70_000));
         $repeat = $reader->read()->snapshots[4];
         self::assertNotSame($staged->id, $repeat->id);
         self::assertSame([4, self::rowsAtSnapshot($expected, $repeat->id)], [$repeat->cubeSliceCount, self::sliceRows($repeat->id)]);
@@ -950,7 +950,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         }
         Database::sql("INSERT INTO hilos_analytics_visit_input (kind, browser_session_id) VALUES ('session', 1)");
         $coverage = $newStart === null ? null : 70_000;
-        $pass = AnalyticsVisitPublisher::start($writer, $coverage);
+        $pass = self::startCovered($writer, $coverage);
         self::assertSame(AnalyticsVisitStep::More, $pass->step());
         $versions = Hilos::$db->analyticsVisitSnapshots;
         self::assertSame($id, $reader->read()->snapshots[1]->id);
@@ -996,7 +996,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         self::assertSame($readings($expected), $readings(self::sliceRows($next)));
         if ($newStart === -10) {
             Database::sql("INSERT INTO hilos_analytics_visit_input (kind, browser_session_id) VALUES ('session', 1)");
-            self::complete(AnalyticsVisitPublisher::start($writer, $coverage));
+            self::complete(self::startCovered($writer, $coverage));
             $repeat = $reader->read()->snapshots[1];
             $expected = self::rowsAtSnapshot($expected, $repeat->id);
             self::assertSame([count($expected), $expected], [$repeat->cubeSliceCount, self::sliceRows($repeat->id)]);
@@ -1035,7 +1035,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
                 VALUES (1, 'first', 'west', 0, 5)");
             Database::sql('INSERT INTO hilos_analytics_visit_input (kind, browser_session_id) VALUES (?, 1)', [AnalyticsVisitInputBatch::SESSION]);
         }
-        $pass = AnalyticsVisitPublisher::start($writer, 0);
+        $pass = self::startCovered($writer, 0);
         if ($shortTrace) {
             self::assertSame(AnalyticsVisitStep::More, $pass->step());
             self::assertSame(2, $versions->forSession(1, 2)->cubeSliceCount);
@@ -1058,7 +1058,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
             self::assertSame([2, [9]], [$versions->forSession(501, 1)->userTraceCount, self::storedActors($last->id)]);
             Database::sql('UPDATE hilos_analytics_visit_snapshot SET user_trace_count = 1 WHERE id = ?', [$last->id], index: self::PEER);
         }
-        self::complete(AnalyticsVisitPublisher::start($writer, 0));
+        self::complete(self::startCovered($writer, 0));
         $whole = (new AnalyticsVisitPublicationReader())->read();
         self::assertSame([3, 0, 0, $last->id, 2, 2], [
             $whole->publishedGeneration, $versions->marker(3)->cubeSliceCount, $whole->coveredThroughTs, $whole->snapshots[501]->id,
@@ -1195,12 +1195,12 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
                 AnalyticsJournalRecord::wsConnectionClose('tail', 26),
             ]);
         }
-        self::complete(AnalyticsVisitPublisher::start($writer, 70_000));
+        self::complete(self::startCovered($writer, 70_000));
         $old = $reader->read();
         self::assertSame([[1, 1, 0, 30, 'closed', [self::FIRST]]], $this->visits(1));
         $neighbor = $old->snapshots[2]->id;
         $this->load('move', [AnalyticsJournalRecord::wsConnectionAttach('second', 'target', null, null, 0)]);
-        $split = AnalyticsVisitPublisher::start($writer, 70_000);
+        $split = self::startCovered($writer, 70_000);
         self::assertSame(AnalyticsVisitStep::More, $split->step());
         $versions = Hilos::$db->analyticsVisitSnapshots;
         self::assertSame($old->snapshots[1]->id, $versions->forSession(1, $old->publishedGeneration)?->id);
@@ -1244,7 +1244,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         Database::sql('UPDATE hilos_analytics_ws_connection SET browser_session_id = 1 WHERE browser_session_id = 3');
         Database::sql('INSERT INTO hilos_analytics_visit_input (kind, browser_session_id, target_session_id) VALUES (?, 3, 1)',
             [AnalyticsVisitInputBatch::MERGE]);
-        $merge = AnalyticsVisitPublisher::start($writer, 70_000);
+        $merge = self::startCovered($writer, 70_000);
         self::assertSame(AnalyticsVisitStep::More, $merge->step());
         self::assertSame($first->id, $versions->forSession(1, $split->buildGeneration)?->id);
         self::assertSame($other->id, $versions->forSession(3, $split->buildGeneration)?->id);
@@ -1330,7 +1330,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         $marker = $versions->marker($whole->publishedGeneration);
         self::assertSame([count($expected), $surviving], [$joined->cubeSliceCount, self::sliceRows($joined->id)]);
         Database::sql("INSERT INTO hilos_analytics_visit_input (kind, browser_session_id) VALUES ('session', 1)");
-        $replacement = AnalyticsVisitPublisher::start($writer, 70_000);
+        $replacement = self::startCovered($writer, 70_000);
         if (in_array($damage, ['contradictory bounds', 'separate close without exact', 'empty dated interval'], true) || $end !== null) {
             try {
                 $replacement->step();
@@ -1382,7 +1382,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         self::complete($replacement, false);
         self::assertSame([], self::sliceRows($joined->id));
         self::assertSame($stagedRows, self::sliceRows($stage->id));
-        self::complete(AnalyticsVisitPublisher::start($writer, 70_000), false);
+        self::complete(self::startCovered($writer, 70_000), false);
         $repeat = $reader->read()->snapshots[1];
         self::assertNotSame($joined->id, $repeat->id);
         self::assertSame([count($stagedRows), self::rowsAtSnapshot($stagedRows, $repeat->id)], [
@@ -1416,7 +1416,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
                 AnalyticsJournalRecord::wsConnectionClose('later', 20),
             ]);
         }
-        self::complete(AnalyticsVisitPublisher::start($writer, 70_000));
+        self::complete(self::startCovered($writer, 70_000));
         $old = $reader->read();
         $previous = $old->snapshots[1];
         $marker = $versions->marker($old->publishedGeneration);
@@ -1445,7 +1445,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         }
 
         $this->load('move', [AnalyticsJournalRecord::wsConnectionAttach('second', 'target', null, null, $secondStart)]);
-        $split = AnalyticsVisitPublisher::start($writer, 70_000);
+        $split = self::startCovered($writer, 70_000);
         self::assertSame(AnalyticsVisitStep::More, $split->step());
         $head = Hilos::$db->analyticsVisitHeads[1];
         $stillSelected = $versions->publishedMarker($head);
@@ -1519,7 +1519,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         foreach ([1 => $firstRows, 2 => $secondRows] as $session => $expected) {
             Database::sql('INSERT INTO hilos_analytics_visit_input (kind, browser_session_id) VALUES (?, ?)',
                 [AnalyticsVisitInputBatch::SESSION, $session]);
-            self::complete(AnalyticsVisitPublisher::start($writer, 70_000));
+            self::complete(self::startCovered($writer, 70_000));
             $repeat = $reader->read()->snapshots[$session];
             self::assertSame([count($expected), self::rowsAtSnapshot($expected, $repeat->id)], [
                 $repeat->cubeSliceCount, self::sliceRows($repeat->id),
@@ -1538,13 +1538,13 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         $reader = new AnalyticsVisitPublicationReader();
         $versions = Hilos::$db->analyticsVisitSnapshots;
         $this->loadVisitWithActionAndView(0, 5);
-        self::complete(AnalyticsVisitPublisher::start($writer, 70_000));
+        self::complete(self::startCovered($writer, 70_000));
         $initial = $reader->read()->snapshots[1];
         self::assertSame([[1, 1, 0, 30, 'closed', [self::FIRST, null]]], $this->visits(1));
         Database::sql('DELETE FROM hilos_analytics_user_action');
         self::assertSame(1, Database::affectedRows());
         Database::sql('INSERT INTO hilos_analytics_visit_input (kind, browser_session_id) VALUES (?, 1)', [AnalyticsVisitInputBatch::SESSION]);
-        self::complete(AnalyticsVisitPublisher::start($writer, 70_000));
+        self::complete(self::startCovered($writer, 70_000));
         self::assertFalse(isset($versions[$initial->id]));
         self::assertSame([], iterator_to_array(Hilos::$db->analyticsVisitRecords->forSnapshot($initial->id)));
 
@@ -1578,7 +1578,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         }
         self::assertSame([3, $surviving], [$prior->cubeSliceCount, self::sliceRows($prior->id)]);
         Database::sql('INSERT INTO hilos_analytics_visit_input (kind, browser_session_id) VALUES (?, 1)', [AnalyticsVisitInputBatch::SESSION]);
-        $pass = AnalyticsVisitPublisher::start($writer, 70_000);
+        $pass = self::startCovered($writer, 70_000);
         if ($damageOpening) {
             self::assertIntervalReplacementRefused($pass);
         } else {
@@ -1623,7 +1623,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         self::assertFalse(isset($versions[$prior->id]));
 
         Database::sql('INSERT INTO hilos_analytics_visit_input (kind, browser_session_id) VALUES (?, 1)', [AnalyticsVisitInputBatch::SESSION]);
-        self::complete(AnalyticsVisitPublisher::start($writer, 70_000));
+        self::complete(self::startCovered($writer, 70_000));
         $repeat = $reader->read()->snapshots[1];
         self::assertSame([3, self::rowsAtSnapshot($expected, $repeat->id)], [$repeat->cubeSliceCount, self::sliceRows($repeat->id)]);
         $assertOrdinary();
@@ -1977,7 +1977,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         $reader = new AnalyticsVisitPublicationReader();
         $versions = Hilos::$db->analyticsVisitSnapshots;
         $this->loadVisitWithActionAndView(0, 5);
-        self::complete(AnalyticsVisitPublisher::start($writer, 70_000));
+        self::complete(self::startCovered($writer, 70_000));
         $old = $reader->read();
         $previous = $old->snapshots[1];
         $marker = $versions->marker($old->publishedGeneration);
@@ -1997,7 +1997,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
             AnalyticsJournalRecord::wsConnectionClose('new', 20),
         ]);
 
-        $pass = AnalyticsVisitPublisher::start($writer, 70_000);
+        $pass = self::startCovered($writer, 70_000);
         self::assertSame(AnalyticsVisitStep::More, $pass->step());
         $stage = $versions->forSession(1, $pass->buildGeneration);
         $expected = [
@@ -2043,7 +2043,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         self::assertSame([4, $expected], [$reader->read()->snapshots[1]->cubeSliceCount, self::sliceRows($active->id)]);
 
         Database::sql('INSERT INTO hilos_analytics_visit_input (kind, browser_session_id) VALUES (?, 1)', [AnalyticsVisitInputBatch::SESSION]);
-        self::complete(AnalyticsVisitPublisher::start($writer, 70_000));
+        self::complete(self::startCovered($writer, 70_000));
         $repeat = $reader->read()->snapshots[1];
         self::assertSame([4, self::rowsAtSnapshot($expected, $repeat->id)], [$repeat->cubeSliceCount, self::sliceRows($repeat->id)]);
         self::assertSame([[2, 0, 12, 20, 'closed', []]], $this->visits(1));
@@ -2871,7 +2871,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         self::assertSame(3, Hilos::$db->analyticsVisitHeads[1]->publishedGeneration);
     }
 
-    /** Only explicit time coverage changes the end, including when a replacement has lost that proof. */
+    /** Only a later proof of time coverage changes the end; a replacement that has lost the proof keeps the published moment. */
     public function testCoverageChangesWithoutANewInputId(): void
     {
         $writer = self::writer();
@@ -2883,14 +2883,14 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         self::complete(AnalyticsVisitPublisher::start($writer));
         self::assertNull(Hilos::$db->analyticsVisitHeads[1]->coveredThroughTs);
         self::assertSame([[1, 0, 0, 10, 'provisional', []]], $this->visits(1));
-        self::complete(AnalyticsVisitPublisher::start($writer, 60100));
+        self::complete(self::startCovered($writer, 60100));
         self::assertSame(60100, Hilos::$db->analyticsVisitHeads[1]->coveredThroughTs);
         self::assertSame([[1, 0, 0, 10, 'closed', []]], $this->visits(1));
         self::assertFalse(Hilos::$db->analyticsVisitSnapshots->forSession(1, 2)->hasProvisional);
-        self::complete(AnalyticsVisitPublisher::start(self::writer(2)));
-        self::assertNull(Hilos::$db->analyticsVisitHeads[1]->coveredThroughTs);
+        self::complete(self::startCovered(self::writer(2), null), false);
+        self::assertSame(60100, Hilos::$db->analyticsVisitHeads[1]->coveredThroughTs);
         self::assertSame($cutoff, Hilos::$db->analyticsVisitHeads[1]->throughInputId);
-        self::assertSame([[1, 0, 0, 10, 'provisional', []]], $this->visits(1));
+        self::assertSame([[1, 0, 0, 10, 'closed', []]], $this->visits(1));
     }
 
     /**
@@ -2909,11 +2909,11 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
     ): void {
         $writer = self::writer();
         $coverage = 160_010;
-        self::complete(AnalyticsVisitPublisher::start($writer, $coverage));
+        self::complete(self::startCovered($writer, $coverage));
         Database::sql('UPDATE hilos_analytics_visit_head SET next_visit_no = 44');
         Database::sql('UPDATE hilos_analytics_visit_snapshot SET cube_slice_count = NULL');
         self::seedLegacyHeldVisit();
-        self::complete(AnalyticsVisitPublisher::start($writer, $coverage));
+        self::complete(self::startCovered($writer, $coverage));
         $reader = new AnalyticsVisitPublicationReader();
         $old = $reader->read()->snapshots[4];
         if ($damage) {
@@ -2932,7 +2932,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         Database::sql("INSERT INTO hilos_analytics_ws_connection (browser_session_id, accept_key, node_id, opened_ts, closed_ts)
             VALUES (4, 'late', 'west', 90000, 90010)");
         Database::sql("INSERT INTO hilos_analytics_visit_input (kind, browser_session_id) VALUES ('session', 4)");
-        $pass = AnalyticsVisitPublisher::start($writer, $coverage);
+        $pass = self::startCovered($writer, $coverage);
         self::assertSame(AnalyticsVisitStep::More, $pass->step());
         self::assertSame($old->id, $reader->read()->snapshots[4]->id);
         self::assertSame($before, self::sliceRows($old->id));
@@ -2965,7 +2965,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
             array_splice($surviving, 5, 1);
             self::assertSame([7, $surviving], [$staged->cubeSliceCount, self::sliceRows($staged->id)]);
             Database::sql("INSERT INTO hilos_analytics_visit_input (kind, browser_session_id) VALUES ('session', 4)");
-            $pass = AnalyticsVisitPublisher::start($writer, $coverage);
+            $pass = self::startCovered($writer, $coverage);
             self::assertSame(AnalyticsVisitStep::More, $pass->step());
             self::assertSame($staged->id, $reader->read()->snapshots[4]->id);
             self::assertSame($surviving, self::sliceRows($staged->id));
@@ -2985,7 +2985,9 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
             self::assertSame($expected, self::sliceRows($staged->id));
         }
         foreach ([150_000, null] as $lessCoverage) {
-            $pass = AnalyticsVisitPublisher::start($writer, $lessCoverage);
+            // A lower or lost proof keeps the published moment and walks nothing by itself: new input restages the history.
+            Database::sql("INSERT INTO hilos_analytics_visit_input (kind, browser_session_id) VALUES ('session', 4)");
+            $pass = self::startCovered($writer, $lessCoverage);
             self::assertSame(AnalyticsVisitStep::More, $pass->step());
             self::assertSame($staged->id, $reader->read()->snapshots[4]->id);
             $staged = $versions->forSession(4, $pass->buildGeneration);
@@ -2996,10 +2998,10 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
             } while ($step === AnalyticsVisitStep::More);
             self::assertSame(AnalyticsVisitStep::Published, $step);
             $whole = $reader->read();
-            self::assertSame([$lessCoverage, 0, $staged->id], [
+            self::assertSame([$coverage, 0, $staged->id], [
                 $whole->coveredThroughTs, $versions->marker($whole->publishedGeneration)->cubeSliceCount, $whole->snapshots[4]->id,
             ]);
-            self::assertSame([[44, 0, 90000, 90010, 'provisional', []]], $this->visits(4));
+            self::assertSame([[44, 0, 90000, 90010, 'closed', []]], $this->visits(4));
             foreach ($disputes as &$row) {
                 $row[0] = $staged->id;
             }
@@ -3045,7 +3047,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
             VALUES (4, 'late', 'west', 90000, 90010)");
         if (!$loseInterval) {
             Database::sql("INSERT INTO hilos_analytics_visit_input (kind, browser_session_id) VALUES ('session', 4)");
-            self::complete(AnalyticsVisitPublisher::start($writer, 160_010));
+            self::complete(self::startCovered($writer, 160_010));
         }
         $before = $reader->read();
         $version = $before->snapshots[4];
@@ -3067,7 +3069,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         self::assertSame([$count, $expected], [$version->cubeSliceCount, self::sliceRows($version->id)]);
 
         Database::sql("INSERT INTO hilos_analytics_visit_input (kind, browser_session_id) VALUES ('session', 4)");
-        $pass = AnalyticsVisitPublisher::start($writer, 160_010);
+        $pass = self::startCovered($writer, 160_010);
         try {
             $pass->step();
             self::fail('A replacement used contradictory disputed bounds: ' . json_encode(
@@ -3106,7 +3108,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
             AnalyticsJournalRecord::wsConnectionAttach('later', 'one', null, null, 90_000),
             AnalyticsJournalRecord::wsConnectionClose('later', 90_010),
         ]);
-        self::complete(AnalyticsVisitPublisher::start($writer, 160_010));
+        self::complete(self::startCovered($writer, 160_010));
         $whole = $reader->read();
         $previous = $whole->snapshots[1];
         $marker = $versions->marker($whole->publishedGeneration);
@@ -3124,7 +3126,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         self::assertSame([3, [$before[0], $dispute]], [$previous->cubeSliceCount, self::sliceRows($previous->id)]);
 
         Database::sql('INSERT INTO hilos_analytics_visit_input (kind, browser_session_id) VALUES (?, 1)', [AnalyticsVisitInputBatch::SESSION]);
-        $pass = AnalyticsVisitPublisher::start($writer, 160_010);
+        $pass = self::startCovered($writer, 160_010);
         self::assertSame(AnalyticsVisitStep::More, $pass->step());
         $stage = $versions->forSession(1, $pass->buildGeneration);
         $expected = self::rowsAtSnapshot([
@@ -3152,7 +3154,7 @@ final class AnalyticsVisitPublisherIntegrationTest extends AnalyticsVisitWriterI
         self::assertSame([], self::sliceRows($previous->id));
         $clean = $reader->read()->snapshots[1];
         self::assertSame([$stage->id, 4, $expected], [$clean->id, $clean->cubeSliceCount, self::sliceRows($clean->id)]);
-        self::complete(AnalyticsVisitPublisher::start($writer, 160_010), false);
+        self::complete(self::startCovered($writer, 160_010), false);
         $repeat = $reader->read()->snapshots[1];
         self::assertSame([$stage->id, 4, $expected], [$repeat->id, $repeat->cubeSliceCount, self::sliceRows($repeat->id)]);
     }

@@ -196,6 +196,7 @@ use Hilos\Core\Analytics\DTO\AnalyticsBrowserEntryCommandData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalLoadedSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalPortionSignalData;
+use Hilos\Core\Analytics\DTO\AnalyticsJournalProgressSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadySignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsSessionlessRequestCommandData;
@@ -821,6 +822,7 @@ final class FrameworkAgentRouteMapTest extends TestCase
             'signals' => [
                 HilosSignalConstants::ANALYTICS_JOURNAL_PORTION => [AnalyticsJournalPortionSignalData::class],
                 HilosSignalConstants::ANALYTICS_JOURNAL_READY => [AnalyticsJournalReadySignalData::class],
+                HilosSignalConstants::ANALYTICS_JOURNAL_PROGRESS => [AnalyticsJournalProgressSignalData::class],
             ],
         ],
         AnalyticsVisitsAgent::class => [

@@ -15,6 +15,7 @@ use Hilos\Core\Analytics\AnalyticsSettingOperation;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalLoadedSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalPortionSignalData;
+use Hilos\Core\Analytics\DTO\AnalyticsJournalProgressSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadySignalData;
 use Hilos\Core\Exception\InvalidFormatException;
@@ -23,6 +24,8 @@ use PHPUnit\Framework\TestCase;
 /** The record, loss-count and signal contracts used across analytics processes. */
 final class AnalyticsJournalRecordTest extends TestCase
 {
+    private const string WATCH_KEY = '00112233445566778899aabbccddeeff';
+
     public function testEventEncodingReportsTheLossOfPayloadAndTheLossOfAWholeRecord(): void
     {
         $payload = ['body' => str_repeat('x', AnalyticsJournalRecord::MAX_LINE_BYTES)];
@@ -194,6 +197,63 @@ final class AnalyticsJournalRecordTest extends TestCase
         AnalyticsLossCount::fromArray(['reason' => 'other', 'events' => 1, 'fromTs' => 10, 'toTs' => 20]);
     }
 
+    public function testTheFramesOfAnExchangeCarryItsKeyAndTheEarlierFormsStayReadable(): void
+    {
+        $file = '000000000001-0123456789abcdef.jsonl';
+        foreach ([
+            [
+                new AnalyticsJournalProgressSignalData('node-2', self::WATCH_KEY, 1_800_000_000_123, true),
+                ['nodeId' => 'node-2', 'watchKey' => self::WATCH_KEY, 'throughTs' => 1_800_000_000_123, 'quiet' => true],
+            ],
+            [
+                new AnalyticsJournalProgressSignalData('node-2', self::WATCH_KEY, 0, false),
+                ['nodeId' => 'node-2', 'watchKey' => self::WATCH_KEY, 'throughTs' => 0, 'quiet' => false],
+            ],
+            [
+                new AnalyticsJournalReadSignalData('node-2', $file, 50, self::WATCH_KEY),
+                ['nodeId' => 'node-2', 'file' => $file, 'offset' => 50, 'watchKey' => self::WATCH_KEY],
+            ],
+            [
+                new AnalyticsJournalLoadedSignalData('node-2', $file, self::WATCH_KEY),
+                ['nodeId' => 'node-2', 'file' => $file, 'watchKey' => self::WATCH_KEY],
+            ],
+            [new AnalyticsJournalReadSignalData('node-2', $file, 50), ['nodeId' => 'node-2', 'file' => $file, 'offset' => 50]],
+            [new AnalyticsJournalLoadedSignalData('node-2', $file), ['nodeId' => 'node-2', 'file' => $file]],
+        ] as [$frame, $wire]) {
+            self::assertSame($wire, $frame->toArray());
+            self::assertSame($wire, $frame::fromArray($wire)->toArray());
+        }
+    }
+
+    public function testAFrameOfAnExchangeWithAWrongTypeOrAMalformedKeyIsRefused(): void
+    {
+        $progress = (new AnalyticsJournalProgressSignalData('node-2', self::WATCH_KEY, 10, true))->toArray();
+        $refused = [
+            [AnalyticsJournalProgressSignalData::class, [...$progress, 'watchKey' => null]],
+            [AnalyticsJournalProgressSignalData::class, [...$progress, 'throughTs' => '10']],
+            [AnalyticsJournalProgressSignalData::class, [...$progress, 'throughTs' => 10.0]],
+            [AnalyticsJournalProgressSignalData::class, [...$progress, 'quiet' => 1]],
+        ];
+        foreach ([
+            new AnalyticsJournalProgressSignalData('node-2', self::WATCH_KEY, 10, true),
+            new AnalyticsJournalReadSignalData('node-2', 'file', 0, self::WATCH_KEY),
+            new AnalyticsJournalLoadedSignalData('node-2', 'file', self::WATCH_KEY),
+        ] as $frame) {
+            foreach ([7, '', substr(self::WATCH_KEY, 1), strtoupper(self::WATCH_KEY)] as $key) {
+                $refused[] = [$frame::class, [...$frame->toArray(), 'watchKey' => $key]];
+            }
+        }
+
+        foreach ($refused as [$class, $payload]) {
+            try {
+                $class::fromArray($payload);
+                self::fail($class . ' accepted ' . json_encode($payload));
+            } catch (InvalidFormatException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
+
     public function testEveryJournalControlFrameRequiresANamedNodeOnTheWire(): void
     {
         foreach ([
@@ -201,6 +261,7 @@ final class AnalyticsJournalRecordTest extends TestCase
             new AnalyticsJournalReadSignalData('standalone', 'file', 0),
             new AnalyticsJournalPortionSignalData('standalone', 'file', 0, 1, [], true, false),
             new AnalyticsJournalLoadedSignalData('standalone', 'file'),
+            new AnalyticsJournalProgressSignalData('standalone', self::WATCH_KEY, 10, true),
         ] as $frame) {
             self::assertEquals($frame, $frame::fromArray($frame->toArray()));
 

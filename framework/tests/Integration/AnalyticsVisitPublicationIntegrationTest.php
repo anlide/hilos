@@ -7,25 +7,40 @@ namespace Hilos\Tests\Integration;
 use Closure;
 use Hilos\Core\Analytics\AnalyticsActionActor;
 use Hilos\Core\Analytics\AnalyticsActionActorKind;
+use Hilos\Core\Analytics\AnalyticsJournalAgent;
+use Hilos\Core\Analytics\AnalyticsJournalDirectory;
 use Hilos\Core\Analytics\AnalyticsJournalLoader;
 use Hilos\Core\Analytics\AnalyticsJournalRecord;
+use Hilos\Core\Analytics\AnalyticsLossReason;
 use Hilos\Core\Analytics\AnalyticsPageView;
 use Hilos\Core\Analytics\AnalyticsPageViewKind;
 use Hilos\Core\Analytics\AnalyticsPersonEvent;
 use Hilos\Core\Analytics\AnalyticsSectionReader;
+use Hilos\Core\Analytics\AnalyticsSettingsCatalog;
 use Hilos\Core\Analytics\AnalyticsStore;
 use Hilos\Core\Analytics\AnalyticsVisitCount;
 use Hilos\Core\Analytics\AnalyticsVisitEventSnapshot;
 use Hilos\Core\Analytics\AnalyticsVisitFactReader;
 use Hilos\Core\Analytics\AnalyticsVisitInput;
 use Hilos\Core\Analytics\AnalyticsVisitInputBatch;
+use Hilos\Core\Analytics\AnalyticsVisitLoss;
+use Hilos\Core\Analytics\AnalyticsVisitLossPage;
+use Hilos\Core\Analytics\AnalyticsVisitProgress;
 use Hilos\Core\Analytics\AnalyticsVisitPublication;
 use Hilos\Core\Analytics\AnalyticsVisitPublicationReader;
 use Hilos\Core\Analytics\AnalyticsVisitPublisher;
 use Hilos\Core\Analytics\AnalyticsVisitSlice;
+use Hilos\Core\Analytics\AnalyticsVisitSliceRow;
 use Hilos\Core\Analytics\AnalyticsVisitStep;
 use Hilos\Core\Analytics\AnalyticsWindowOrder;
+use Hilos\Core\Analytics\AnalyticsWriterAgent;
+use Hilos\Core\Analytics\DTO\AnalyticsJournalLoadedSignalData;
+use Hilos\Core\Analytics\DTO\AnalyticsJournalPortionSignalData;
+use Hilos\Core\Analytics\DTO\AnalyticsJournalProgressSignalData;
+use Hilos\Core\Analytics\DTO\AnalyticsJournalReadSignalData;
+use Hilos\Core\Analytics\DTO\AnalyticsJournalReadySignalData;
 use Hilos\Core\Exception\ValidationException;
+use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Table\TableAnchorDirection;
 use Hilos\Core\Table\TableConstants;
 use Hilos\Database\Context\HilosDbContext;
@@ -48,6 +63,10 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
     private const string UNPROVEN = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
     private const string RETURN_RUN = 'ffffffffffffffffffffffffffffffff';
 
+    /** @var int 2026-01-15 10:00:00 UTC */
+    private const int TEN = 1_768_471_200_000;
+    private const int MINUTE_MS = 60_000;
+
     /** A zero needs a marker on the current attempt, including after a return to the original rule. */
     public function testWaitingFailureReadyZeroAndInvalidation(): void
     {
@@ -62,7 +81,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         self::loseStagedVersion($first);
         self::assertWithheld($reader->read(), 'failed', 'failed');
 
-        self::complete(AnalyticsVisitPublisher::start($writer, 0));
+        self::complete(self::startCovered($writer, 0));
         $zero = $reader->read();
         self::assertSame(['ready', 'ready', 1, 2, 1, 60_000, 0, 0, false, false, 0], [
             $zero->state, $zero->phase, $zero->attempt, $zero->publishedGeneration, $zero->ruleVersion, $zero->gapMs,
@@ -177,7 +196,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
             AnalyticsJournalRecord::userAction(self::SECOND, 'one', null, 'save', null, 20),
             self::actor(self::SECOND, 20),
         ]);
-        $pass = AnalyticsVisitPublisher::start($writer, 60_100);
+        $pass = self::startCovered($writer, 60_100);
         $later = self::load('later', [AnalyticsJournalRecord::browserSessionIdentity('second', 'account', '8', 1)]);
         self::assertGreaterThan($next, $later);
         self::assertSame(AnalyticsVisitStep::More, $pass->step());
@@ -200,7 +219,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         self::complete($pass, false);
         self::assertSame([[1, 1, 0, 100, 'provisional', [self::FIRST]]], self::visits($old, 1));
 
-        $failure = AnalyticsVisitPublisher::start($writer, 60_100);
+        $failure = self::startCovered($writer, 60_100);
         self::assertSame(AnalyticsVisitStep::More, $failure->step());
         self::loseStagedVersion($failure);
         $kept = $reader->read();
@@ -208,7 +227,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
             $kept->state, $kept->phase, $kept->publishedGeneration, $kept->throughInputId, $kept->coveredThroughTs,
         ]);
         self::assertSame(self::visits($new, 1), self::visits($kept, 1));
-        self::complete(AnalyticsVisitPublisher::start($writer, 60_100));
+        self::complete(self::startCovered($writer, 60_100));
         self::assertSame([1, 2], array_keys($reader->read()->snapshots));
 
         $db = new class extends HilosDbContext {
@@ -248,7 +267,13 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         self::assertWithheld($reader->read(), 'unavailable', 'ready');
         self::assertWithheld($reader->read(1), 'unavailable', 'ready');
         self::assertWithheld($reader->read(2), 'unavailable', 'ready');
-        self::complete(AnalyticsVisitPublisher::start($writer, 60_100));
+        $progress = $reader->readProgress(60_100);
+        self::assertSame(['unavailable', 60_100, true, null, null, null], [
+            $progress->state, $progress->journals->coveredThroughTs, $progress->hasUnaccountedInput,
+            $progress->throughInputId, $progress->coveredThroughTs, $progress->throughLossId,
+        ]);
+        self::assertLosses($reader->readLosses(1, 4, 0, 60_100), [4, $later, 60_100, 0, null], []);
+        self::complete(self::startCovered($writer, 60_100));
         $afterMove = $reader->read();
         self::assertSame([], $afterMove->records[1]);
         self::assertSame(self::visits($new, 1), self::visits($afterMove, 2));
@@ -261,35 +286,221 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         self::assertFalse(Database::hasOpenTransactions());
     }
 
-    /** Only explicit coverage settles the right edge, even with events much later in another session. */
+    /**
+     * The tab leaves at 10:00 and the minute ends at 10:01. Only the moment both journals are proven through settles the
+     * end, even with later events in other sessions. A return exactly at the end of the minute continues the visit.
+     */
     public function testInclusiveMinuteOneMillisecondOverAndCoverageWithoutInput(): void
+    {
+        $opened = self::TEN - 600_000;
+        $returned = self::TEN + self::MINUTE_MS;
+        $writer = self::writer();
+        $reader = new AnalyticsVisitPublicationReader();
+        self::requireNode('east');
+        self::requireNode('west');
+        $journals = new AnalyticsNodeJournals('east', 'west');
+        try {
+            // The first batch is loaded with its file. The writer has met both nodes, and neither has proven anything.
+            $journals->append('west', self::TEN, [
+                ...self::tab('first', 'exact', $opened, self::TEN),
+                AnalyticsJournalRecord::userAction(self::FIRST, 'first', null, 'edit', null, $opened),
+                self::actor(self::FIRST, $opened),
+                ...self::tab('third', 'over', $opened, self::TEN),
+                ...self::tab('fifth', 'waiting', $opened, self::TEN),
+            ]);
+            $journals->step('west', self::TEN + 10_000);
+            self::complete(AnalyticsVisitPublisher::start($writer));
+            $unproven = $reader->read();
+            self::assertNull($unproven->coveredThroughTs);
+            self::assertSame([[1, 1, $opened, self::TEN, 'provisional', [self::FIRST]]], self::visits($unproven, 1));
+            self::assertSame([[2, 0, $opened, self::TEN, 'provisional', []]], self::visits($unproven, 2));
+            self::assertSame([[3, 0, $opened, self::TEN, 'provisional', []]], self::visits($unproven, 3));
+            self::assertProgress($reader->readProgress(self::TEN + 10_000), [null, false], ['east' => null, 'west' => null], [
+                $unproven->throughInputId, null, 0,
+            ]);
+
+            // East proves 10:00:59.999. West cuts its journal at 10:01:00.000, before the later events of the same file.
+            $journals->step('east', $returned - 1);
+            $journals->append('west', $returned, [
+                AnalyticsJournalRecord::wsConnectionOpen('second', null, $returned),
+                AnalyticsJournalRecord::wsConnectionAttach('second', 'exact', null, null, $returned),
+                AnalyticsJournalRecord::userAction(self::SECOND, 'second', null, 'save', null, $returned),
+                self::actor(self::SECOND, $returned),
+            ]);
+            $journals->step('west', $returned);
+            $journals->append('west', $returned + 9_000, [
+                AnalyticsJournalRecord::wsConnectionClose('second', $returned + 8_000),
+                ...self::tab('fourth', 'over', $returned + 1, $returned + 8_000),
+                ...self::tab('sixth', 'later', $returned + 7_000, $returned + 8_000),
+            ]);
+            self::assertNull($reader->readProgress($returned + 9_000)->journals->coveredThroughTs);
+            $journals->step('west', $returned + 10_000);
+            self::assertProgress(
+                $reader->readProgress($returned + 10_000), [$returned - 1, true], ['east' => 10_001, 'west' => 10_000],
+                [$unproven->throughInputId, null, 0],
+            );
+            self::complete(AnalyticsVisitPublisher::start($writer));
+            $short = $reader->read();
+            self::assertSame([$returned - 1, 0, true], [
+                $short->coveredThroughTs, $short->throughLossId, $short->snapshots[3]->hasProvisional,
+            ]);
+            self::assertGreaterThan($unproven->throughInputId, $short->throughInputId);
+            self::assertSame(
+                [[1, 2, $opened, $returned + 8_000, 'provisional', [self::FIRST, self::SECOND]]], self::visits($short, 1),
+            );
+            self::assertSame([
+                [2, 0, $opened, self::TEN, 'closed', []], [4, 0, $returned + 1, $returned + 8_000, 'provisional', []],
+            ], self::visits($short, 2));
+            self::assertSame(self::visits($unproven, 3), self::visits($short, 3));
+
+            // One more millisecond of common proof, without any input.
+            $journals->step('east', $returned + 9_999);
+            self::assertProgress(
+                $reader->readProgress($returned + 10_000), [$returned, false], ['east' => 1, 'west' => 10_000],
+                [$short->throughInputId, $returned - 1, 0],
+            );
+            self::complete(AnalyticsVisitPublisher::start($writer));
+            $settled = $reader->read();
+            self::assertSame([$short->throughInputId, $returned, 0, false], [
+                $settled->throughInputId, $settled->coveredThroughTs, $settled->throughLossId, $settled->snapshots[3]->hasProvisional,
+            ]);
+            self::assertSame([[3, 0, $opened, self::TEN, 'closed', []]], self::visits($settled, 3));
+            self::assertSame(self::TEN, $settled->records[3][0]->lastPresentTs);
+            self::assertSame(self::visits($short, 1), self::visits($settled, 1));
+            self::assertSame(self::visits($short, 2), self::visits($settled, 2));
+        } finally {
+            $journals->remove();
+        }
+    }
+
+    /** A later moment or a later loss needs a new marker alone. A node without a proof moves nothing back. */
+    public function testCoverageAndLossesCatchUpWithoutChangingTheRows(): void
     {
         $writer = self::writer();
         $reader = new AnalyticsVisitPublicationReader();
-        $cutoff = self::load('returns', [
-            ...self::tab('first', 'exact', 0, 100),
-            ...self::tab('second', 'exact', 60_100, 70_000),
-            ...self::tab('third', 'over', 0, 100),
-            ...self::tab('fourth', 'over', 60_101, 70_000),
-            ...self::tab('fifth', 'waiting', 0, 100),
-            ...self::tab('sixth', 'later', 100_000, 110_000),
+        $cutoff = self::load('day', [
+            ...self::tab('first', 'one', 0, 100),
+            AnalyticsJournalRecord::userAction(self::FIRST, 'first', null, 'edit', null, 10),
+            self::actor(self::FIRST, 10),
+            ...self::tab('second', 'two', 0, 200),
         ]);
+        self::complete(self::startCovered($writer, 60_200));
+        $rows = self::storedHistories();
+        $markers = [Hilos::$db->analyticsVisitSnapshots->marker(1)->id];
+        self::assertSame([1, $cutoff, 60_200, 0], self::boundaries($reader->read()));
+        self::assertSame([false, false], self::column(array_values($reader->read()->snapshots), 'hasProvisional'));
+
+        self::proveJournal(120_000);
+        self::assertProgress($reader->readProgress(120_000), [120_000, false], ['west' => 0], [$cutoff, 60_200, 0]);
         self::complete(AnalyticsVisitPublisher::start($writer));
-        $whole = $reader->read();
-        self::assertNull($whole->coveredThroughTs);
-        self::assertSame([[1, 0, 0, 70_000, 'provisional', []]], self::visits($whole, 1));
-        self::assertSame([[2, 0, 0, 100, 'closed', []], [3, 0, 60_101, 70_000, 'provisional', []]], self::visits($whole, 2));
-        self::assertSame([[4, 0, 0, 100, 'provisional', []]], self::visits($whole, 3));
-        self::complete(AnalyticsVisitPublisher::start($writer, 60_099));
-        $short = $reader->read(3);
-        self::assertSame([$cutoff, 60_099, true], [$short->throughInputId, $short->coveredThroughTs, $short->snapshots[3]->hasProvisional]);
-        self::assertSame(self::visits($whole, 3), self::visits($short, 3));
-        self::complete(AnalyticsVisitPublisher::start($writer, 60_100));
-        $settled = $reader->read();
-        self::assertSame([$cutoff, 60_100, false], [$settled->throughInputId, $settled->coveredThroughTs, $settled->snapshots[3]->hasProvisional]);
-        self::assertSame([[4, 0, 0, 100, 'closed', []]], self::visits($settled, 3));
-        self::assertSame(100, $settled->records[3][0]->lastPresentTs);
-        self::assertSame(self::visits($whole, 1), self::visits($settled, 1));
+        self::assertSame([2, $cutoff, 120_000, 0], self::boundaries($reader->read()));
+        self::assertSame($rows, self::storedHistories());
+        $markers[] = Hilos::$db->analyticsVisitSnapshots->marker(2)->id;
+
+        // The moments agree and no visit input is waiting. The loss alone puts the publication behind.
+        self::loadLoss('lost', 3, 50, 60);
+        self::assertProgress($reader->readProgress(120_000), [120_000, true], ['west' => 0], [$cutoff, 120_000, 0]);
+        self::complete(AnalyticsVisitPublisher::start($writer));
+        self::assertSame([3, $cutoff, 120_000, 1], self::boundaries($reader->read()));
+        self::assertSame($rows, self::storedHistories());
+        $markers[] = Hilos::$db->analyticsVisitSnapshots->marker(3)->id;
+        self::assertCount(3, array_unique($markers));
+
+        self::requireNode('east');
+        self::assertProgress($reader->readProgress(120_000), [null, false], ['east' => null, 'west' => 0], [$cutoff, 120_000, 1]);
+        self::complete(AnalyticsVisitPublisher::start($writer), false);
+        self::assertSame([3, $cutoff, 120_000, 1], self::boundaries($reader->read()));
+        self::assertSame($rows, self::storedHistories());
+    }
+
+    /**
+     * A guest acts at 23:59 and the fact arrives at 00:05, after 00:04 was proven. The moment covers what the journal
+     * had accepted, so the fact and a loss of the same minute show as unaccounted input until the next switch.
+     */
+    public function testLateFactAndLossShowAroundTheSwitchAtTheSameMoment(): void
+    {
+        $midnight = 86_400_000;
+        $proven = $midnight + 240_000;
+        $reader = new AnalyticsVisitPublicationReader();
+        $evening = self::load('evening', [
+            ...self::tab('tab', 'night', $midnight - 120_000, $midnight + 120_000),
+            AnalyticsJournalRecord::loss(AnalyticsLossReason::JOURNAL_FULL, 5, $midnight - 600_000, $midnight - 540_000),
+            AnalyticsJournalRecord::loss(AnalyticsLossReason::RESTORE, 1, $midnight, $midnight + 10),
+            AnalyticsJournalRecord::loss(AnalyticsLossReason::RECORD_DROPPED, 2, $midnight - 1, $midnight + 10),
+        ]);
+        self::proveJournal(null);
+        self::assertSame('waiting', $reader->readLosses(1, 1, 0, $midnight - 1)->state);
+        $waiting = $reader->readProgress($proven);
+        self::assertSame(['waiting', $evening, 3, null, null, null], [
+            $waiting->state, $waiting->latestInputId, $waiting->latestLossId, $waiting->hasUnaccountedInput,
+            $waiting->throughInputId, $waiting->throughLossId,
+        ]);
+        $writer = self::writer();
+        self::complete(AnalyticsVisitPublisher::start($writer));
+        $known = [
+            [1, 'west', 'journal_full', 5, $midnight - 600_000, $midnight - 540_000],
+            [3, 'west', 'record_dropped', 2, $midnight - 1, $midnight + 10],
+        ];
+        self::assertLosses($reader->readLosses(1, 1, 0, $midnight - 1), [1, $evening, null, 3, null], $known);
+
+        self::complete(self::startCovered($writer, $proven));
+        $before = $reader->read();
+        self::assertSame([2, $evening, $proven, 3], self::boundaries($before));
+        self::assertSame([[1, 0, $midnight - 120_000, $midnight + 120_000, 'closed', []]], self::visits($before, 1));
+        self::assertSame(['unknown'], self::groupsAt($reader, 2, $midnight - 1));
+
+        $late = self::load('late', [
+            AnalyticsJournalRecord::userAction(self::FIRST, 'tab', null, 'read', null, $midnight - self::MINUTE_MS),
+            self::actor(self::FIRST, $midnight - self::MINUTE_MS, AnalyticsActionActorKind::Guest),
+        ]);
+        self::assertGreaterThan($evening, $late);
+        self::assertProgress(
+            $reader->readProgress($midnight + 300_000), [$proven, true], ['west' => self::MINUTE_MS], [$evening, $proven, 3],
+        );
+        self::loadLoss('late loss', 4, $midnight - 50_000, $midnight - 40_000);
+        $pending = $reader->readProgress($midnight + 300_000);
+        self::assertSame([$late, 4, 4, 12], [
+            $pending->latestInputId, $pending->latestLossId, $pending->journals->nodes[0]->lossCount, $pending->journals->nodes[0]->lostEvents,
+        ]);
+        self::assertSame(self::content($before), self::content($reader->read()));
+        self::assertSame(['unknown'], self::groupsAt($reader, 2, $midnight - 1));
+        self::assertLosses($reader->readLosses(1, 2, 0, $midnight - 1), [2, $evening, $proven, 3, null], $known);
+
+        self::complete(AnalyticsVisitPublisher::start($writer));
+        $after = $reader->read();
+        self::assertSame([3, $late, $proven, 4], self::boundaries($after));
+        self::assertSame($late, Hilos::$db->analyticsVisitSnapshots->marker(3)->observedInputId);
+        self::assertSame([[1, 1, $midnight - 120_000, $midnight + 120_000, 'closed', [self::FIRST]]], self::visits($after, 1));
+        self::assertSame(['guest'], self::groupsAt($reader, 3, $midnight - 1));
+        self::assertProgress(
+            $reader->readProgress($midnight + 300_000), [$proven, false], ['west' => self::MINUTE_MS], [$late, $proven, 4],
+        );
+        $known[] = [4, 'west', 'journal_full', 4, $midnight - 50_000, $midnight - 40_000];
+        self::assertLosses($reader->readLosses(1, 3, 0, $midnight - 1), [3, $late, $proven, 4, null], $known);
+        self::assertLosses($reader->readLosses(1, 3, 0, $midnight - 1, limit: 2), [3, $late, $proven, 4, 3], array_slice($known, 0, 2));
+        self::assertLosses($reader->readLosses(1, 3, 0, $midnight - 1, limit: 2, afterId: 3), [3, $late, $proven, 4, null], [$known[2]]);
+        self::assertLosses($reader->readLosses(1, 3, $midnight + 11, $proven), [3, $late, $proven, 4, null], []);
+        foreach ([
+            $reader->readLosses(1, 2, 0, $midnight - 1), $reader->readLosses(2, 3, 0, $midnight - 1), $reader->readLosses(1, 3, 1, 0),
+            $reader->readLosses(1, 3, 0, 1, limit: 0), $reader->readLosses(1, 3, 0, 1, limit: 501), $reader->readLosses(1, 3, 0, 1, afterId: -1),
+        ] as $refused) {
+            self::assertEquals(new AnalyticsVisitLossPage('unavailable'), $refused);
+        }
+
+        Database::sql('RENAME TABLE hilos_analytics_loss TO hilos_analytics_loss_away', index: self::PEER);
+        try {
+            self::assertEquals(new AnalyticsVisitProgress('failed'), $reader->readProgress($proven));
+            self::assertEquals(new AnalyticsVisitLossPage('failed'), $reader->readLosses(1, 3, 0, $midnight - 1));
+        } finally {
+            Database::sql('RENAME TABLE hilos_analytics_loss_away TO hilos_analytics_loss', index: self::PEER);
+        }
+
+        // A head from before the field existed cannot say which losses its publication took in.
+        Database::sql('UPDATE hilos_analytics_visit_head SET through_loss_id = NULL', index: self::PEER);
+        self::assertEquals(new AnalyticsVisitLossPage('unavailable'), $reader->readLosses(1, 3, 0, $midnight - 1));
+        $legacy = $reader->readProgress($proven);
+        self::assertSame(['ready', null, null], [$legacy->state, $legacy->hasUnaccountedInput, $legacy->throughLossId]);
+        self::assertFalse(Database::hasOpenTransactions());
     }
 
     /** Source time zero is 09:59. An uncertain departure has bounds and can leave a later visit undisputed. */
@@ -1344,10 +1555,10 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
             [1, 0, 65_000, null, 'unknown', 'uncertain', null, 65_000, null, true],
         ];
         $input = self::load('closed tabs', $initial);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         $next = self::load('joining point', $second);
         self::assertGreaterThan($input, $next);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         self::assertNull(Hilos::$db->analyticsVisitSnapshots->forSession(1, 1));
         $records = [[3, 0, 'uncertain', null, 65_000, null, true, []]];
         self::assertSame([], self::endDifferences($reader, 2, $next, $times, $states, $records));
@@ -1403,15 +1614,15 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         }
         $input = self::load('later maximum', $third);
         self::assertGreaterThan($next, $input);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         self::assertNull(Hilos::$db->analyticsVisitSnapshots->forSession(1, 2));
         $replacement = self::endDifferences($reader, 3, $input, $times, $states, $records);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000), false);
+        self::complete(self::startCovered($writer, 130_000), false);
         self::assertSame($replacement, self::endDifferences($reader, 3, $input, $times, $states, $records));
         if (!$shortAnchor && $control === null) {
             $next = self::load('another maximum', [AnalyticsJournalRecord::wsConnectionIpChange('tab', '192.0.2.3', 64_500)]);
             self::assertGreaterThan($input, $next);
-            self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+            self::complete(self::startCovered($writer, 130_000));
             self::assertNull(Hilos::$db->analyticsVisitSnapshots->forSession(1, 3));
             self::assertSame($replacement, self::endDifferences($reader, 5, $next, $times, $states, $records));
         }
@@ -1420,7 +1631,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         self::load('closed tabs', $initial);
         self::load('joining point', $second);
         $input = self::load('later maximum', $third);
-        self::complete(AnalyticsVisitPublisher::start(self::writer(), 130_000));
+        self::complete(self::startCovered(self::writer(), 130_000));
         $records[0][0] = 1;
         self::assertSame([], self::endDifferences($reader, 1, $input, $times, $fresh, $records), 'Independent first publication');
         self::assertSame([], $replacement, 'Replacement after a published join');
@@ -1451,9 +1662,9 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
             [1, 0, 65_000, null, 'unknown', 'uncertain', null, 65_000, null, true],
         ];
         self::load('closed tabs', $initial);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         $previous = self::load('joining point', [AnalyticsJournalRecord::wsConnectionIpChange('tab', '192.0.2.1', $join)]);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         self::assertSame([], self::endDifferences($reader, 2, $previous, $times, $states, [[3, 0, 'uncertain', null, 65_000, null, true, []]]));
         if ($shortAnchor) {
             $record = $reader->read()->records[1][0];
@@ -1470,7 +1681,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         }
         $input = self::load('later maximum', $later);
         self::assertGreaterThan($previous, $input);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         self::assertNull(Hilos::$db->analyticsVisitSnapshots->forSession(1, 2));
         if ($maximum > 65_000) {
             $states[array_key_last($states)][3] = $maximum;
@@ -1484,13 +1695,13 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         }
         $records = [[3, 0, 'uncertain', null, $maximum, null, true, []]];
         $replacement = self::endDifferences($reader, 3, $input, $times, $states, $records, $session);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000), false);
+        self::complete(self::startCovered($writer, 130_000), false);
         self::assertSame($replacement, self::endDifferences($reader, 3, $input, $times, $states, $records, $session));
 
         $this->rebuildAnalyticsSchema();
         self::load('closed tabs', $initial);
         $input = self::load('last available point', $later);
-        self::complete(AnalyticsVisitPublisher::start(self::writer(), 130_000));
+        self::complete(self::startCovered(self::writer(), 130_000));
         $fresh = [
             $states[0],
             [1, 0, 1000, $maximum, 'unknown', 'closed', 1000, null, null, false],
@@ -1537,11 +1748,11 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         $number = $multiple ? 4 : 1;
         if (!$incomplete) {
             self::load('separate tabs', $initial);
-            self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+            self::complete(self::startCovered($writer, 130_000));
             $initial = [];
         }
         $first = self::load('joining point', [...$initial, AnalyticsJournalRecord::wsConnectionIpChange('tab', '192.0.2.1', $join)]);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         $times = [$return - 1, $return, 62_000, 65_000, 125_001, $join, $join + 500, $later, $end];
         $states = [
             [1, 0, 0, 1000, 'unknown', $disputed ? 'uncertain' : 'open', null, $disputed ? 0 : null, null, $disputed],
@@ -1592,7 +1803,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         }
         $next = self::load('later maximum', [AnalyticsJournalRecord::wsConnectionIpChange('tab', '192.0.2.2', $later)]);
         self::assertGreaterThan($first, $next);
-        $publisher = AnalyticsVisitPublisher::start($writer, 130_000);
+        $publisher = self::startCovered($writer, 130_000);
         if ($gap) {
             self::assertSame(AnalyticsVisitStep::More, $publisher->step());
             self::assertSame([1], Hilos::$db->analyticsVisitSnapshots->stagedSessions($generation + 1, 0));
@@ -1606,7 +1817,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         self::assertSame(0, Hilos::$db->analyticsVisitSnapshots->marker($generation + 1)?->cubeSliceCount);
         $replacement = self::endDifferences($reader, $generation + 1, $next, $times, $states, $records);
         $replacementSnapshot = $reader->read()->snapshots[1]->id;
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000), false);
+        self::complete(self::startCovered($writer, 130_000), false);
         self::assertSame($replacementSnapshot, $reader->read()->snapshots[1]->id);
         self::assertSame($replacement, self::endDifferences($reader, $generation + 1, $next, $times, $states, $records));
         self::assertSame([[], []], [$original, $replacement], 'Original and replacement around the published join');
@@ -1624,9 +1835,9 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
             AnalyticsJournalRecord::wsConnectionIpChange('later', '192.0.2.2', 65_000),
         ];
         self::load('separate disputed return', [...self::lostTab('tab', self::OPENING, 0, 1000), ...$return]);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         $prior = self::load('joining point', [AnalyticsJournalRecord::wsConnectionIpChange('tab', '192.0.2.1', 63_000)]);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         $times = [62_999, 63_000, 64_999, 65_000, 65_499, 65_500, 65_999, 66_000];
         $states = [
             [1, 0, 0, 1000, 'unknown', 'uncertain', null, 0, null, true],
@@ -1644,7 +1855,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         );
         self::assertSame(1, Database::affectedRows());
         $next = self::load('later maximum', [AnalyticsJournalRecord::wsConnectionIpChange('tab', '192.0.2.3', 66_000)]);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         $states[4][3] = 66_000;
         $states[] = [1, 0, 66_000, null, 'unknown', 'uncertain', null, 66_000, null, true];
         $records[0][4] = 66_000;
@@ -1674,10 +1885,10 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
             [1, 0, 65_000, null, 'unknown', 'uncertain', null, 65_000, null, true],
         ];
         $input = self::load('closed tabs', [...self::tab('tab', 'first', 0, 1000), ...self::tab('later', 'first', 61_001, 65_000)]);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         $previous = self::load('joining point', [AnalyticsJournalRecord::wsConnectionIpChange('tab', '192.0.2.1', 63_000)]);
         self::assertGreaterThan($input, $previous);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         self::assertSame([], self::endDifferences($reader, 2, $previous, $times, $states, [[3, 0, 'uncertain', null, 65_000, null, true, []]]));
 
         $maximum = $laterReturn ? 126_000 : 66_000;
@@ -1715,16 +1926,16 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
 
         $input = self::load('later maximum', $newFacts);
         self::assertGreaterThan($previous, $input);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         self::assertNull(Hilos::$db->analyticsVisitSnapshots->forSession(1, 2));
         $replacement = self::endDifferences($reader, 3, $input, $times, $states, $records);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000), false);
+        self::complete(self::startCovered($writer, 130_000), false);
         self::assertSame($replacement, self::endDifferences($reader, 3, $input, $times, $states, $records));
         self::assertSame([], $replacement);
         if ($laterReturn) {
             $next = self::load('another maximum', [AnalyticsJournalRecord::wsConnectionIpChange('tab', '192.0.2.3', 127_000)]);
             self::assertGreaterThan($input, $next);
-            self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+            self::complete(self::startCovered($writer, 130_000));
             self::assertNull(Hilos::$db->analyticsVisitSnapshots->forSession(1, 3));
             self::assertSame([], self::endDifferences($reader, 5, $next, $times, $states, $records));
         }
@@ -1798,11 +2009,11 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
             $records[0][7] = [['action', 125_500]];
         }
         self::load('closed tabs', $initial);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         self::load('first join', $second);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         $previous = self::load('second join', $third);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         self::assertSame([], self::endDifferences($reader, 3, $previous, $times, $published, $records));
         $before = $reader->read();
         $record = $before->records[1][0];
@@ -1844,7 +2055,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         }
 
         if ($control === null || $control === 'published guest') {
-            self::complete(AnalyticsVisitPublisher::start($writer, 130_000), false);
+            self::complete(self::startCovered($writer, 130_000), false);
         }
         $newFacts = [AnalyticsJournalRecord::wsConnectionIpChange('tab', '192.0.2.3', 127_000)];
         if ($returnProof && $control !== 'published guest') {
@@ -1863,7 +2074,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
             array_unshift($records[0][7], ['action', 64_000]);
         }
         $input = self::load('later maximum', $newFacts);
-        $publisher = AnalyticsVisitPublisher::start($writer, 130_000);
+        $publisher = self::startCovered($writer, 130_000);
         $generation = $publisher->buildGeneration;
         self::assertSame([], self::endDifferences($reader, 3, $previous, $times, $published, $previousRecords));
         if ($control === 'overlap') {
@@ -1914,20 +2125,20 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         }
         $replacement = self::endDifferences($reader, $generation, $input, $times, $expected, $records, streamFrom: [65_000]);
         $snapshot = $reader->read()->snapshots[1]->id;
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000), false);
+        self::complete(self::startCovered($writer, 130_000), false);
         self::assertSame($snapshot, $reader->read()->snapshots[1]->id);
         self::assertSame($replacement, self::endDifferences($reader, $generation, $input, $times, $expected, $records, streamFrom: [65_000]));
         self::assertSame([], $replacement);
         if ($anchorEnd === 125_999 && !$returnProof && $control === null) {
             $next = self::load('another maximum', [AnalyticsJournalRecord::wsConnectionIpChange('tab', '192.0.2.4', 128_000)]);
-            self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+            self::complete(self::startCovered($writer, 130_000));
             self::assertSame([], self::endDifferences($reader, 7, $next, [...$times, 127_999, 128_000], $expected, $records));
             self::assertNull(Hilos::$db->analyticsVisitSnapshots->forSession(1, $generation));
             self::assertSame(0, Hilos::$db->analyticsVisitSlices->countForSnapshot($snapshot));
 
             $this->rebuildAnalyticsSchema();
             $input = self::load('independent history', [...$initial, ...$second, ...$third, ...$newFacts]);
-            self::complete(AnalyticsVisitPublisher::start(self::writer(), 130_000));
+            self::complete(self::startCovered(self::writer(), 130_000));
             $records[0][0] = 1;
             self::assertSame([], self::endDifferences($reader, 1, $input, $times, [
                 $opening[0],
@@ -1965,13 +2176,13 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         $closed = [1, 0, 1000, 1200, 'unknown', 'closed', 1000, null, null, false];
         $tail = [1, 0, 1300, null, 'unknown', 'uncertain', null, 1300, null, true];
         $input = self::load('closed', $initial);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         self::assertSame([], self::endDifferences($reader, 1, $input, $times, [
             $open, [1, 0, 1000, null, 'unknown', 'closed', 1000, null, null, false],
         ], [[1, 0, 'closed', 1000, 1000, 1000, false, []]]));
         $next = self::load('first point', $second);
         self::assertGreaterThan($input, $next);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         self::assertSame([], self::endDifferences($reader, 2, $next, $times, [
             $open, $closed, [1, 0, 1200, null, 'unknown', 'uncertain', null, 1200, null, true],
         ], [[1, 0, 'uncertain', null, 1200, null, true, []]]));
@@ -1980,7 +2191,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         }
         $input = self::load('last point', $third);
         self::assertGreaterThan($next, $input);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         self::assertNull(Hilos::$db->analyticsVisitSnapshots->forSession(1, 2));
         $records = [[1, 0, 'uncertain', null, 1300, null, true, []]];
         $expected = [$open, $closed, [1, 0, 1200, 1300, 'unknown', 'uncertain', null, 1200, null, true], $tail];
@@ -1988,7 +2199,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
             self::assertSame([[], 0], [$reader->read()->records[1], $reader->read()->snapshots[1]->cubeSliceCount]);
         }
         $changes = self::endDifferences($reader, 3, $input, $times, $expected, $records, $session);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000), false);
+        self::complete(self::startCovered($writer, 130_000), false);
         self::assertSame($changes, self::endDifferences($reader, 3, $input, $times, $expected, $records, $session));
 
         if ($loseOpening) {
@@ -1997,11 +2208,11 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
                 new AnalyticsPageView(self::OPENING, AnalyticsPageViewKind::Open, 0))];
             $next = self::load('late view', $late);
             self::assertGreaterThan($input, $next);
-            self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+            self::complete(self::startCovered($writer, 130_000));
             self::assertNull(Hilos::$db->analyticsVisitSnapshots->forSession(1, 3));
             $records[0][7] = [['page_open', 500]];
             $restored = self::endDifferences($reader, 5, $next, [500, ...$times], $expected, $records);
-            self::complete(AnalyticsVisitPublisher::start($writer, 130_000), false);
+            self::complete(self::startCovered($writer, 130_000), false);
             self::assertSame($restored, self::endDifferences($reader, 5, $next, [500, ...$times], $expected, $records));
             self::assertSame([], $restored, 'Replacement after losing the opening in P3');
         }
@@ -2014,7 +2225,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         if ($loseOpening) {
             $input = self::load('late view', $late);
         }
-        self::complete(AnalyticsVisitPublisher::start(self::writer(), 130_000));
+        self::complete(self::startCovered(self::writer(), 130_000));
         self::assertSame([], self::endDifferences($reader, 1, $input, $times, [
             $open, [1, 0, 1000, 1300, 'unknown', 'closed', 1000, null, null, false], $tail,
         ], $records, $session));
@@ -2190,7 +2401,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
             self::assertNull($facts->actions(1, $second->lastId, 1)->lastId);
         });
 
-        self::complete(AnalyticsVisitPublisher::start(self::writer(), 130_000));
+        self::complete(self::startCovered(self::writer(), 130_000));
         $reader = new AnalyticsVisitPublicationReader();
         self::assertSame([], self::endDifferences($reader, 1, $input, [$at - 1, $at, $at + 1, $join], [
             [1, 0, 0, 1000, 'unknown', 'open', null, null, null, false],
@@ -2251,7 +2462,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
             AnalyticsJournalRecord::userAction(self::SECOND, 'returning', null, 'edit', null, $close),
             self::actor(self::SECOND, $close, $guest ? AnalyticsActionActorKind::Guest : AnalyticsActionActorKind::Account),
         ]);
-        self::complete(AnalyticsVisitPublisher::start(self::writer(), 130_000));
+        self::complete(self::startCovered(self::writer(), 130_000));
         $reader = new AnalyticsVisitPublicationReader();
         $group = $guest ? 'unknown' : 'signed_in';
         $records = $guest ? [] : [[1, 0, 'uncertain', null, $join, null, true, [
@@ -2316,7 +2527,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
                 ...self::disputedReturnFacts($bounded),
                 ...($signIn === null ? [] : [self::returnSignIn($signIn)]),
             ]);
-            self::complete(AnalyticsVisitPublisher::start(self::writer(), 130_000));
+            self::complete(self::startCovered(self::writer(), 130_000));
             $reader = new AnalyticsVisitPublicationReader();
             $publication = $reader->read();
             [$visit] = $publication->records[1];
@@ -2354,7 +2565,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         $coverage = $pointOnly ? 125_499 : 125_998;
         $beforeTimes = $pointOnly ? [125_499] : [125_499, 125_500, 125_998];
         $first = self::load('bounded disputed return', self::disputedReturnFacts(true, $pointOnly));
-        self::complete(AnalyticsVisitPublisher::start($writer, $coverage));
+        self::complete(self::startCovered($writer, $coverage));
         $firstAnswer = $reader->read();
         $old = $firstAnswer->snapshots[1]->id;
         $originalContent = self::content($firstAnswer);
@@ -2369,7 +2580,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
             streamFrom: [125_500], coverage: $coverage);
         $next = self::load('late sign-in', [self::returnSignIn($signIn)]);
         self::assertGreaterThan($first, $next);
-        $pass = AnalyticsVisitPublisher::start($writer, 130_000);
+        $pass = self::startCovered($writer, 130_000);
         self::assertSame(AnalyticsVisitStep::More, $pass->step());
         self::assertSame([1], Hilos::$db->analyticsVisitSnapshots->stagedSessions(2, 0));
         self::assertNull(Hilos::$db->analyticsVisitSnapshots->marker(2));
@@ -2404,7 +2615,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         self::complete($pass, false);
         self::assertNull(Hilos::$db->analyticsVisitSnapshots->forSession(1, 1));
         self::assertSame(0, Hilos::$db->analyticsVisitSlices->countForSnapshot($old));
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000), false);
+        self::complete(self::startCovered($writer, 130_000), false);
         self::assertSame($snapshot, $reader->read()->snapshots[1]->id);
         self::assertSame($replacementContent, self::content($reader->read()));
         self::assertSame($replacement, self::endDifferences($reader, 2, $next, $times, $states, $after, streamFrom: [125_500]));
@@ -2416,7 +2627,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
             ...self::disputedReturnFacts(true, $pointOnly),
             self::returnSignIn($signIn),
         ]);
-        self::complete(AnalyticsVisitPublisher::start(self::writer(), 130_000));
+        self::complete(self::startCovered(self::writer(), 130_000));
         self::assertSame($replacementContent, self::content($reader->read()));
         self::assertSame([], self::endDifferences($reader, 1, $input, $times, $states, $after, streamFrom: [125_500]));
         self::assertSame([[], []], [$original, $replacement], 'Original and replacement point and stream');
@@ -2453,12 +2664,12 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         $writer = self::writer();
         $facts = self::disputedReturnFacts(true, pointOnly: true, secondPoint: true);
         self::load('two tabs on the disputed return', $facts);
-        self::complete(AnalyticsVisitPublisher::start($writer, 125_499));
+        self::complete(self::startCovered($writer, 125_499));
         $priorConnections = $checkBasis($reader->read(), 'unknown');
 
         $signIn = self::returnSignIn(125_500);
         $input = self::load('late sign-in', [$signIn]);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         $answer = $reader->read();
         [$visit] = $answer->records[1];
         $points = array_filter($answer->anchors[$visit->id], static fn ($anchor): bool =>
@@ -2482,7 +2693,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
 
         $this->rebuildAnalyticsSchema();
         $freshInput = self::load('same evidence on the first pass', [...$facts, $signIn]);
-        self::complete(AnalyticsVisitPublisher::start(self::writer(), 130_000));
+        self::complete(self::startCovered(self::writer(), 130_000));
         $checkBasis($reader->read(), 'signed_in');
         self::assertSame([], self::endDifferences($reader, 1, $freshInput, $times, $freshStates, $ordinary, streamFrom: [125_500]));
         self::assertSame([], $replacement, 'Both published groups survive when two shared points qualify');
@@ -2500,7 +2711,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         $reader = new AnalyticsVisitPublicationReader();
         $writer = self::writer();
         self::load('bounded disputed return', self::disputedReturnFacts(true));
-        self::complete(AnalyticsVisitPublisher::start($writer, 125_998));
+        self::complete(self::startCovered($writer, 125_998));
         $old = $reader->read();
         $snapshot = $old->snapshots[1]->id;
         [$visit] = $old->records[1];
@@ -2524,7 +2735,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
             self::assertSame(1, Database::affectedRows());
         }
         $input = self::load('late sign-in', [self::returnSignIn(125_999)]);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
 
         $group = $difference === 'opposing group' ? 'guest' : 'unknown';
         $incomplete = $difference !== 'different incomplete flag';
@@ -2559,7 +2770,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         $reader = new AnalyticsVisitPublicationReader();
         $writer = self::writer();
         $input = self::load('bounded disputed return', self::disputedReturnFacts(true));
-        self::complete(AnalyticsVisitPublisher::start($writer, 125_998));
+        self::complete(self::startCovered($writer, 125_998));
         $snapshot = $reader->read()->snapshots[1]->id;
         $marker = Hilos::$db->analyticsVisitSnapshots->marker(1)?->id;
         self::assertNotNull($marker);
@@ -2568,7 +2779,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         self::assertSame(1, Database::affectedRows());
         self::load('late sign-in', [self::returnSignIn(125_999)]);
         try {
-            self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+            self::complete(self::startCovered($writer, 130_000));
             self::fail('Contradictory disputed bounds were accepted');
         } catch (ValidationException $failure) {
             self::assertStringContainsString('contradictory interval boundaries', $failure->getMessage());
@@ -3097,7 +3308,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         $reader = new AnalyticsVisitPublicationReader();
         $writer = self::writer();
         $input = self::load('recorded ends', $initial);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         self::assertSame([],
             self::endDifferences($reader, 1, $input, $times, $prior, $before, undecided: $priorUndecided || $before === []),
             'Previous publication',
@@ -3108,12 +3319,12 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
 
         $laterInput = self::load('later evidence', $later);
         self::assertGreaterThan($input, $laterInput);
-        self::complete(AnalyticsVisitPublisher::start($writer, 130_000));
+        self::complete(self::startCovered($writer, 130_000));
         self::assertNull(Hilos::$db->analyticsVisitSnapshots->forSession(1, 1));
         $replacement = self::endDifferences($reader, 2, $laterInput, $times, $changed, $after);
         $content = self::content($reader->read(), byOpening: $freshOrdinary !== null);
         if ($damage || $freshOrdinary !== null) {
-            self::complete(AnalyticsVisitPublisher::start($writer, 130_000), false);
+            self::complete(self::startCovered($writer, 130_000), false);
             self::assertSame($replacement, self::endDifferences($reader, 2, $laterInput, $times, $changed, $after));
         }
 
@@ -3121,7 +3332,7 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
         $input = self::load('recorded ends', $initial);
         $laterInput = self::load('later evidence', $later);
         self::assertGreaterThan($input, $laterInput);
-        self::complete(AnalyticsVisitPublisher::start(self::writer(), 130_000));
+        self::complete(self::startCovered(self::writer(), 130_000));
         self::assertSame($content, self::content($reader->read(), byOpening: $freshOrdinary !== null));
         if ($freshNumber !== null) {
             $after[0][0] = $freshNumber;
@@ -3256,6 +3467,83 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
     }
 
     /**
+     * @param string $file Journal receipt name
+     * @param int $events Lost events
+     * @param int $fromTs First moment of the loss
+     * @param int $toTs Last moment of the loss
+     */
+    private static function loadLoss(string $file, int $events, int $fromTs, int $toTs): void
+    {
+        $loss = AnalyticsJournalRecord::loss(AnalyticsLossReason::JOURNAL_FULL, $events, $fromTs, $toTs);
+        $outcome = new AnalyticsJournalLoader(new AnalyticsStore())->load('west', $file, [AnalyticsJournalRecord::encode($loss)]);
+        self::assertSame([1, [], null], [$outcome->recordCount, $outcome->skipped, $outcome->visitInputId]);
+    }
+
+    /**
+     * @param AnalyticsVisitPublication $answer Ready publication
+     * @return list<?int> Its generation, accepted input, proven moment and accepted losses
+     */
+    private static function boundaries(AnalyticsVisitPublication $answer): array
+    {
+        self::assertSame('ready', $answer->state);
+        return [$answer->publishedGeneration, $answer->throughInputId, $answer->coveredThroughTs, $answer->throughLossId];
+    }
+
+    /**
+     * @param AnalyticsVisitProgress $progress Comparison over a ready publication
+     * @param array{?int, bool} $now Moment the nodes share now and whether the publication is behind the input
+     * @param array<string, ?int> $lagMs Lag by node
+     * @param array{int, ?int, int} $published Input, moment and losses of the publication
+     */
+    private static function assertProgress(AnalyticsVisitProgress $progress, array $now, array $lagMs, array $published): void
+    {
+        self::assertSame('ready', $progress->state);
+        self::assertSame($now, [$progress->journals->coveredThroughTs, $progress->hasUnaccountedInput]);
+        self::assertSame($lagMs, $progress->nodeLagMs);
+        self::assertSame($published, [$progress->throughInputId, $progress->coveredThroughTs, $progress->throughLossId]);
+    }
+
+    /**
+     * @param AnalyticsVisitLossPage $page Ready portion
+     * @param list<?int> $basis Generation, input, moment and losses of its publication, and where the next portion starts
+     * @param list<list<int|string>> $expected Losses in registration order
+     */
+    private static function assertLosses(AnalyticsVisitLossPage $page, array $basis, array $expected): void
+    {
+        self::assertSame('ready', $page->state);
+        self::assertSame($basis, [
+            $page->publishedGeneration, $page->throughInputId, $page->coveredThroughTs, $page->throughLossId, $page->nextAfterId,
+        ]);
+        self::assertSame($expected, array_map(static fn (AnalyticsVisitLoss $loss): array => array_values((array)$loss), $page->losses));
+    }
+
+    /**
+     * @param AnalyticsVisitPublicationReader $reader Reader of the publication
+     * @param int $generation Published generation
+     * @param int $atTs Right edge
+     * @return list<string> Participant group of every state at the edge
+     */
+    private static function groupsAt(AnalyticsVisitPublicationReader $reader, int $generation, int $atTs): array
+    {
+        $page = $reader->readSlices(1, $generation, $atTs);
+        self::assertSame('ready', $page->state);
+        return array_map(static fn (AnalyticsVisitSliceRow $row): string => $row->slice->participantGroup, $page->rows);
+    }
+
+    /** @return array<string, list<array<string, mixed>>> Every stored row of every history with its id, the markers left out */
+    private static function storedHistories(): array
+    {
+        $rows = ['snapshot' => Database::sql(
+            'SELECT * FROM hilos_analytics_visit_snapshot WHERE browser_session_id IS NOT NULL ORDER BY id', index: self::PEER,
+        )->rows()];
+        foreach (['record', 'event', 'anchor', 'hold', 'user_trace', 'slice'] as $part) {
+            $rows[$part] = Database::sql("SELECT * FROM hilos_analytics_visit_{$part} ORDER BY id", index: self::PEER)->rows();
+        }
+        self::assertNotSame([], $rows['record']);
+        return $rows;
+    }
+
+    /**
      * @param string $key Connection key
      * @param string $token Browser session token
      * @param int $start Opening
@@ -3315,8 +3603,8 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
     private static function assertWithheld(AnalyticsVisitPublication $answer, string $state, ?string $phase): void
     {
         self::assertSame([$state, $phase], [$answer->state, $answer->phase]);
-        self::assertSame(array_fill(0, 10, null), [
-            $answer->publishedGeneration, $answer->throughInputId, $answer->coveredThroughTs,
+        self::assertSame(array_fill(0, 11, null), [
+            $answer->publishedGeneration, $answer->throughInputId, $answer->coveredThroughTs, $answer->throughLossId,
             $answer->incomplete, $answer->undecided, $answer->visitCount,
             $answer->snapshots, $answer->records, $answer->events, $answer->anchors,
         ]);
@@ -3424,5 +3712,89 @@ final class AnalyticsVisitPublicationIntegrationTest extends AnalyticsVisitWrite
             $histories[$sessionId] = [$snapshot->incomplete, $snapshot->undecided, $snapshot->needsLiveness, $snapshot->hasProvisional, $visits];
         }
         return $histories;
+    }
+}
+
+/**
+ * The real journals of the nodes and the one cluster writer, joined by the frames they queue.
+ *
+ * Every batch, step and arrival has the moment the case gives it, so nothing here waits. Opening a journal
+ * and loading a file still read the clock, and no boundary or visit is made of what they read.
+ */
+final class AnalyticsNodeJournals
+{
+    private readonly string $root;
+    private readonly AnalyticsWriterAgent $writer;
+
+    /** @var array<string, AnalyticsJournalDirectory> Files of each node */
+    private array $directories = [];
+
+    /** @var array<string, AnalyticsJournalAgent> Journal agent of each node */
+    private array $agents = [];
+
+    /** @param string ...$nodes Nodes the register already lists */
+    public function __construct(string ...$nodes)
+    {
+        $this->root = sys_get_temp_dir() . '/hilos-visit-journals-' . bin2hex(random_bytes(6));
+        mkdir($this->root);
+        foreach ($nodes as $node) {
+            $this->directories[$node] = new AnalyticsJournalDirectory($this->root . '/' . $node, $node);
+            $this->agents[$node] = new AnalyticsJournalAgent();
+            $this->agents[$node]->openJournal($this->directories[$node], $node, AnalyticsSettingsCatalog::DEFAULT_JOURNAL_MAX_BYTES);
+        }
+        $this->writer = new AnalyticsWriterAgent();
+        $this->writer->onStart();
+    }
+
+    /**
+     * @param string $node Node that accepts the batch
+     * @param int $atMs Moment it accepts it
+     * @param list<array<string, mixed>> $records Source facts
+     */
+    public function append(string $node, int $atMs, array $records): void
+    {
+        $this->directories[$node]->append(array_map(AnalyticsJournalRecord::encode(...), $records), count($records), $atMs);
+    }
+
+    /**
+     * Steps the journal of one node, then the writer until no frame is left between it and any journal.
+     *
+     * @param string $node Node whose journal is due
+     * @param int $atMs Moment of every step and arrival
+     */
+    public function step(string $node, int $atMs): void
+    {
+        $this->agents[$node]->step($atMs);
+        do {
+            $this->writer->step($atMs);
+            $delivered = false;
+            while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+                $frame = $signal->data instanceof AgentSignalData ? $signal->data->data : null;
+                $arrive = match (true) {
+                    $frame instanceof AnalyticsJournalReadySignalData => fn () => $this->writer->applyReady($frame, $atMs),
+                    $frame instanceof AnalyticsJournalPortionSignalData => fn () => $this->writer->applyPortion($frame, $atMs),
+                    $frame instanceof AnalyticsJournalProgressSignalData => fn () => $this->writer->applyProgress($frame, $atMs),
+                    $frame instanceof AnalyticsJournalReadSignalData, $frame instanceof AnalyticsJournalLoadedSignalData =>
+                        fn () => $this->agents[$frame->nodeId]->onSignalAgent($signal->data, 'writer', $signal->signalName->getName()),
+                    default => null,
+                };
+                if ($arrive !== null) {
+                    $arrive();
+                    $delivered = true;
+                }
+            }
+        } while ($delivered);
+    }
+
+    /** Takes the directories away with whatever the case left unread. */
+    public function remove(): void
+    {
+        foreach (array_keys($this->directories) as $node) {
+            foreach (array_diff((array)scandir($this->root . '/' . $node), ['.', '..']) as $file) {
+                unlink($this->root . '/' . $node . '/' . $file);
+            }
+            rmdir($this->root . '/' . $node);
+        }
+        rmdir($this->root);
     }
 }

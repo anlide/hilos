@@ -58,6 +58,8 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         '20261231100349422743_HIL-2844_visit_slice',
     ];
 
+    private const string JOURNAL_PROGRESS_CHANGE = '20270101111806495239_HIL-2845_journal_progress';
+
     private const string WEBAUTHN_RP_CHANGE = '20261223220330382632_HIL-2819_webauthn_rp';
 
     private const array I18N_CATALOG_CHANGES = [
@@ -463,7 +465,8 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
                 $pageView = $this->analyticsChangeOrigin($project->root, 40, self::PAGE_VIEW_CHANGE, $catalog);
                 $visits = $this->visitAnalyticsOrigins($project->root, 41, $catalog);
                 $catalogHistory = $this->i18nCatalogInstallPairs($project->root, 46, $catalog, $schema);
-                foreach ([$actionActor, $pageView, ...$visits, ...$catalogHistory] as $migration) {
+                $journalProgress = $this->journalProgressOrigin($project->root, 48, $catalog);
+                foreach ([$actionActor, $pageView, ...$visits, ...$catalogHistory, $journalProgress] as $migration) {
                     $origins[] = $migration;
                     $coveredParts[] = $migration->parts[0];
                 }
@@ -1184,6 +1187,8 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
             array_push($origins, ...$this->visitAnalyticsOrigins($project->root, $visitPublicationIndices[$index], $catalog));
             $catalogUpdateIndices = [199, 155, 155, 136, 154, 138];
             array_push($origins, ...$this->i18nCatalogInstallPairs($project->root, $catalogUpdateIndices[$index], $catalog, $schema));
+            $journalProgressIndices = [201, 157, 157, 138, 156, 140];
+            $origins[] = $this->journalProgressOrigin($project->root, $journalProgressIndices[$index], $catalog);
             self::assertSame([], $catalog->missingParts(array_column($schema->selectedUnits($project->facade), 'key'), $origins));
         }
         $this->assertLaterSecondFactorMomentTracks($projects, $catalog, $schema);
@@ -1414,6 +1419,8 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
                 self::assertSame([], array_intersect($historyUnits, $selected), $name);
                 self::assertSame([], $files, $name);
                 $this->visitAnalyticsOrigins($project->root, self::ANALYTICS_START_WITHOUT_I18N[$name], $catalog);
+                $progressNumber = self::ANALYTICS_START_WITHOUT_I18N[$name] + count(self::VISIT_ANALYTICS_CHANGES);
+                $this->journalProgressOrigin($project->root, $progressNumber, $catalog);
                 continue;
             }
 
@@ -1429,10 +1436,11 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
             ], $files, $name);
             $this->visitAnalyticsOrigins($project->root, $number - count(self::VISIT_ANALYTICS_CHANGES), $catalog);
             $this->i18nCatalogInstallPairs($project->root, $number, $catalog, $schema);
+            $this->journalProgressOrigin($project->root, $writeNumber + 1, $catalog);
         }
     }
 
-    /** Completed tracks publish nothing, and a prefix receives exactly the missing install pairs. */
+    /** Completed tracks publish nothing, and a prefix receives exactly the missing pairs of its tail. */
     public function testCatalogInstallPlanningOnCompleteTracksAndPrefixes(): void
     {
         $schema = new FrameworkSchemaCatalog();
@@ -1443,7 +1451,10 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
             $numbers = self::CATALOG_INSTALL_NUMBERS[$name] ?? null;
             if ($numbers === null) {
                 self::assertArrayHasKey($name, self::ANALYTICS_START_WITHOUT_I18N);
-                $this->assertCatalogInstallPlan($project, $installer, []);
+                $progressNumber = self::ANALYTICS_START_WITHOUT_I18N[$name] + count(self::VISIT_ANALYTICS_CHANGES);
+                $this->assertCatalogInstallPlan($project, $installer, [
+                    $progressNumber => basename($this->analyticsChangeBase($project->root, $progressNumber, self::JOURNAL_PROGRESS_CHANGE)),
+                ]);
                 continue;
             }
 
@@ -1451,6 +1462,7 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
             $this->assertCatalogInstallPlan($project, $installer, [
                 $update => sprintf('%03d_framework_install_i18n_catalog_update', $update),
                 $write => sprintf('%03d_framework_install_i18n_catalog_write', $write),
+                $write + 1 => basename($this->analyticsChangeBase($project->root, $write + 1, self::JOURNAL_PROGRESS_CHANGE)),
             ]);
         }
     }
@@ -1458,7 +1470,7 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
     /**
      * @param FrameworkMigrationProject $project Registered demo track
      * @param FrameworkMigrationInstaller $installer Planner for the current framework sources
-     * @param array<int, string> $expectedPairs Pending pair numbers and stems before history is installed
+     * @param array<int, string> $expectedPairs Numbers and stems of the pairs at the end of the track, in migration order
      */
     private function assertCatalogInstallPlan(
         FrameworkMigrationProject $project,
@@ -1881,6 +1893,7 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         foreach (self::VISIT_ANALYTICS_CHANGES as $offset => $visitChange) {
             $laterBases[] = $this->analyticsChangeBase($root, 35 + $offset, $visitChange);
         }
+        $laterBases[] = $this->analyticsChangeBase($root, 40, self::JOURNAL_PROGRESS_CHANGE);
         self::assertSame([
             $base . '.sql',
             $base . '_down.sql',
@@ -1925,6 +1938,7 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         $momentChanges[] = $this->analyticsChangeOrigin($root, 33, self::ACTION_ACTOR_CHANGE, $catalog);
         $momentChanges[] = $this->analyticsChangeOrigin($root, 34, self::PAGE_VIEW_CHANGE, $catalog);
         array_push($momentChanges, ...$this->visitAnalyticsOrigins($root, 35, $catalog));
+        $momentChanges[] = $this->journalProgressOrigin($root, 40, $catalog);
         $momentPartsOnDisk = array_merge(...array_map(
             static fn (FrameworkMigrationOrigin $moment): array => $moment->parts,
             $momentChanges,
@@ -2199,6 +2213,7 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         }
         $laterBases[] = $root . '/038_framework_install_i18n_catalog_update';
         $laterBases[] = $root . '/039_framework_install_i18n_catalog_write';
+        $laterBases[] = $this->analyticsChangeBase($root, 40, self::JOURNAL_PROGRESS_CHANGE);
         $laterFiles = array_merge(...array_map(static fn (string $path): array => [$path . '.sql', $path . '_down.sql'], $laterBases));
         self::assertSame([
             $base . '.sql',
@@ -2240,6 +2255,7 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         $momentChanges[] = $this->analyticsChangeOrigin($root, 32, self::PAGE_VIEW_CHANGE, $catalog);
         array_push($momentChanges, ...$this->visitAnalyticsOrigins($root, 33, $catalog));
         array_push($momentChanges, ...$this->i18nCatalogInstallPairs($root, 38, $catalog, $schema));
+        $momentChanges[] = $this->journalProgressOrigin($root, 40, $catalog);
         $momentPartsOnDisk = array_merge(...array_map(
             static fn (FrameworkMigrationOrigin $moment): array => $moment->parts,
             $momentChanges,
@@ -2268,6 +2284,22 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
             $origins[] = $origin;
         }
         return $origins;
+    }
+
+    /**
+     * @param string $root Project migration track
+     * @param int $index Number of the journal progress pair
+     * @param FrameworkMigrationCatalog $catalog Immutable framework sources
+     * @return FrameworkMigrationOrigin Verified journal progress change
+     */
+    private function journalProgressOrigin(string $root, int $index, FrameworkMigrationCatalog $catalog): FrameworkMigrationOrigin
+    {
+        $origin = $this->analyticsChangeOrigin($root, $index, self::JOURNAL_PROGRESS_CHANGE, $catalog);
+        self::assertSame(FrameworkMigrationOrigin::CHANGE, $origin->kind);
+        self::assertSame(['analytics'], $origin->units);
+        self::assertSame([$catalog->part(self::JOURNAL_PROGRESS_CHANGE, 'analytics')->toArray()], $this->partRecords($origin->parts));
+
+        return $origin;
     }
 
     /** Reads one appended analytics change independently of the historic baseline pair. */

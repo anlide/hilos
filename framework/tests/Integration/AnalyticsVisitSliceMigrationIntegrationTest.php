@@ -29,7 +29,6 @@ use Hilos\Database\Migration\FrameworkMigrationOrigin;
 use Hilos\Database\Migration\FrameworkMigrationProject;
 use Hilos\Database\Migration\FrameworkMigrationProjectRegistry;
 use Hilos\Database\Migration\FrameworkSchemaCatalog;
-use Hilos\Database\MigrationSqlReader;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\View\Item\AnalyticsVisitSlice;
 use Hilos\Fs\FsPath;
@@ -46,18 +45,15 @@ final class AnalyticsVisitSliceMigrationIntegrationTest extends FrameworkIntegra
 
     public function testUpDownUpFromUserTracesPreservesThePublicationAndMatchesTheCleanSchema(): void
     {
-        $schema = new FrameworkSchemaCatalog();
-        $catalog = new FrameworkMigrationCatalog($schema);
+        $catalog = new FrameworkMigrationCatalog(new FrameworkSchemaCatalog());
         $source = $catalog->part(self::SLICES, FrameworkSchemaCatalog::ANALYTICS);
         $clean = [];
         $cleanBefore = [];
-        $this->onDisposableDatabase(function () use ($schema, $source, &$clean, &$cleanBefore): void {
-            $this->runScript($schema->unit(FrameworkSchemaCatalog::ANALYTICS)->upPath);
+        $this->onDisposableDatabase(function () use ($catalog, $source, &$clean, &$cleanBefore): void {
+            $this->createCleanTablesThrough($catalog, self::SLICES);
             $clean = $this->definitions();
             $this->assertStorageContract();
-            foreach (MigrationSqlReader::statements($source->downSql) as $statement) {
-                Database::sql($statement);
-            }
+            $this->runSql($source->downSql);
             $cleanBefore = $this->definitions();
         });
 

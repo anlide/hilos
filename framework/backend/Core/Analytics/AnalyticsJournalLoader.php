@@ -306,6 +306,29 @@ final class AnalyticsJournalLoader
     }
 
     /**
+     * Whether a file that can no longer be read was loaded before it vanished.
+     *
+     * The same receipts count as in {@see self::load()}. The header that would tell a file of the old
+     * empty id is gone with the file, so its receipt counts by name: the random tail of a name
+     * belongs to one file.
+     *
+     * @param string $nodeId Effective node id of the file's node
+     * @param string $fileName Exact name of the ready file
+     * @return bool Whether its receipt stands in the database
+     * @throws DatabaseException When the lookup fails
+     */
+    public function isLoaded(string $nodeId, string $fileName): bool
+    {
+        $previousIndex = Database::getCurrentIndex();
+        Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        try {
+            return $this->store->isFileLoaded($nodeId, $fileName) || $this->store->isFileLoaded('', $fileName);
+        } finally {
+            Database::useConnection($previousIndex);
+        }
+    }
+
+    /**
      * @param string $nodeId Effective node id
      * @param string $fileName Ready file name
      * @param list<string> $lines Journal lines in file order
@@ -460,7 +483,7 @@ final class AnalyticsJournalLoader
      * @param array<mixed> $record Well-formed loss record
      * @param string $nodeId Node whose file carried the count
      * @return ?AnalyticsJournalSkip Always null after insertion
-     * @throws DatabaseException When the insert fails
+     * @throws DatabaseException When the guard or the insert fails
      */
     private function applyLoss(array $record, string $nodeId): ?AnalyticsJournalSkip
     {

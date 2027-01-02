@@ -339,10 +339,37 @@ final class AnalyticsJournalDirectory
      */
     public function oldestReady(): ?string
     {
-        $ready = array_values(array_filter(FsPath::entries($this->path), self::isReadyName(...)));
-        sort($ready, SORT_STRING);
+        return $this->readyNames()[0] ?? null;
+    }
 
-        return $ready[0] ?? null;
+    /**
+     * Names every file that holds something the writer has not confirmed: the ready ones, then the open one as it will be named once ready.
+     *
+     * Bytes this journal wrote and no longer finds belong to a file that vanished without a
+     * receipt, a ready one or one that was open then and begun anew by the next write. The listing
+     * would pass for a shorter queue, or for an empty one, so it is refused.
+     *
+     * @return list<string> Ready names in the order of their numbers, empty when the journal holds nothing
+     * @throws DirectoryNotFoundException When the subdirectory is not there
+     * @throws FileReadException When the subdirectory cannot be listed or a file measured
+     * @throws FileNotFoundException When the files hold fewer bytes than this journal counted, or one vanishes before it is measured
+     */
+    public function unconfirmedFiles(): array
+    {
+        $files = $this->readyNames();
+        $found = $this->openBytes;
+        foreach ($files as $file) {
+            $found += FsPath::size($this->filePath($file));
+        }
+        if ($found < $this->bytes) {
+            throw new FileNotFoundException('Journal files vanished without a receipt, bytes missing: ' . ($this->bytes - $found));
+        }
+
+        if ($this->openStem !== null) {
+            $files[] = $this->openStem . self::READY_SUFFIX;
+        }
+
+        return $files;
     }
 
     /**
@@ -375,22 +402,23 @@ final class AnalyticsJournalDirectory
      * Deletes a ready file the writer loaded; a file already gone, or a name that is no ready file's, is left be.
      *
      * @param string $file Name of a ready file
+     * @return ?string Name of the file this call deleted, or null when it left everything be
      * @throws FileDeleteException When the file stays
      * @throws FileNotFoundException When a ready file vanishes before it is measured
      * @throws FileReadException When its size cannot be read
      */
-    public function delete(string $file): void
+    public function delete(string $file): ?string
     {
-        if (!self::isReadyName($file)) {
-            return;
+        $path = $this->filePath($file);
+        if (!self::isReadyName($file) || !is_file($path)) {
+            return null;
         }
 
-        $path = $this->filePath($file);
-        if (is_file($path)) {
-            $size = FsPath::size($path);
-            FsPath::delete($path);
-            $this->bytes = max(0, $this->bytes - $size);
-        }
+        $size = FsPath::size($path);
+        FsPath::delete($path);
+        $this->bytes = max(0, $this->bytes - $size);
+
+        return $file;
     }
 
     /**
@@ -569,6 +597,19 @@ final class AnalyticsJournalDirectory
         }
 
         return new AnalyticsJournalPortion($lines, $nextOffset, $nextOffset >= $size, $passedOver);
+    }
+
+    /**
+     * @return list<string> Names of the ready files on the disk, in the order of their numbers
+     * @throws DirectoryNotFoundException When the subdirectory is not there
+     * @throws FileReadException When the subdirectory cannot be listed
+     */
+    private function readyNames(): array
+    {
+        $ready = array_values(array_filter(FsPath::entries($this->path), self::isReadyName(...)));
+        sort($ready, SORT_STRING);
+
+        return $ready;
     }
 
     /**

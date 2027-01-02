@@ -492,8 +492,17 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
             }
             $firstSlice = $reader->readSlices($before->attempt, $before->publishedGeneration, $cutoff, fromTs: $moment, limit: 1);
             self::assertNotNull($firstSlice->next);
+            // Before the pass this node's journals are confirmed, and the publication itself recorded that it counted no losses.
+            $watchKey = str_repeat('af', 16);
+            Database::sql(
+                'INSERT INTO hilos_analytics_journal_progress (node_id, watch_key, covered_through_ts, confirmed_ts, quiet) VALUES (?, ?, ?, ?, 0)',
+                ['west', $watchKey, $moment + 100, $moment + 200],
+            );
+            $readProgress = 'SELECT node_id FROM hilos_analytics_journal_progress WHERE watch_key = ?';
+            self::assertSame('west', Database::sql($readProgress, [$watchKey])->field('node_id'));
             $readHead = 'SELECT * FROM hilos_analytics_visit_head WHERE id = 1';
             $original = Database::sql($readHead)->row();
+            self::assertSame('0', (string)$original['through_loss_id']);
             $guard = 'SELECT kind FROM hilos_analytics_visit_input WHERE id = 1';
             self::assertSame('guard', Database::sql($guard)->field('kind'));
             $tables = [
@@ -502,6 +511,7 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
                 'hilos_analytics_visit_user_trace', 'hilos_analytics_visit_slice',
             ];
             $registry = PiiRegistry::collect();
+            self::assertTrue($registry->isPurged(self::CONNECTION_INDEX, 'hilos_analytics_journal_progress'));
             foreach ($tables as $table) {
                 self::assertTrue($registry->isPurged(self::CONNECTION_INDEX, $table));
                 self::assertNotEmpty(Database::sql("SELECT id FROM `{$table}`")->rows());
@@ -514,6 +524,8 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
             foreach ($tables as $table) {
                 self::assertSame([], Database::sql("SELECT id FROM `{$table}`")->rows(), $table);
             }
+            // The former watch key finds no row to confirm, so the surviving head is left without a witness.
+            self::assertSame([], Database::sql($readProgress, [$watchKey])->rows());
             self::assertFalse(isset(Hilos::$db->analyticsVisitHolds[$holds[0]->id]));
             self::assertFalse(isset(Hilos::$db->analyticsVisitUserTraces[(int)$trace['id']]));
             foreach ($slices as $slice) {
@@ -544,6 +556,8 @@ final class PiiRegistryCoverageTest extends IntegrationTestCase
                 $next->visitNo, $next->participantKind, $next->userId, $rebuilt->events[$next->id],
             ]);
             self::assertSame($next->visitNo + 1, Hilos::$db->analyticsVisitHeads[1]->nextVisitNo);
+            self::assertSame(0, Hilos::$db->analyticsVisitHeads[1]->throughLossId);
+            self::assertSame([], Database::sql('SELECT node_id FROM hilos_analytics_journal_progress')->rows());
         } finally {
             $pair->close();
         }

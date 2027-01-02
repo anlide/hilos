@@ -30,6 +30,7 @@ use Hilos\HilosException;
  * @property-read ?int $publishedAttempt
  * @property-read ?int $throughInputId
  * @property-read ?int $coveredThroughTs
+ * @property-read ?int $throughLossId
  * @property-read int $nextVisitNo
  * @property-read ?string $restoreAttemptId
  * @property-read ?string $restoreFreezeId
@@ -70,6 +71,7 @@ class AnalyticsVisitHead extends DbItem
             ObjectAnalyticsVisitHead::publishedAttempt => $this->_object->publishedAttempt,
             ObjectAnalyticsVisitHead::throughInputId => $this->_object->throughInputId,
             ObjectAnalyticsVisitHead::coveredThroughTs => $this->_object->coveredThroughTs,
+            ObjectAnalyticsVisitHead::throughLossId => $this->_object->throughLossId,
             ObjectAnalyticsVisitHead::nextVisitNo => $this->_object->nextVisitNo,
             ObjectAnalyticsVisitHead::restoreAttemptId => $this->_object->restoreAttemptId,
             ObjectAnalyticsVisitHead::restoreFreezeId => $this->_object->restoreFreezeId,

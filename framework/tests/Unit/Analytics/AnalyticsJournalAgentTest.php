@@ -21,9 +21,11 @@ use Hilos\Core\Analytics\AnalyticsSettingsCatalog;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalLoadedSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalPortionSignalData;
+use Hilos\Core\Analytics\DTO\AnalyticsJournalProgressSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadySignalData;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Environment\EnvAccessor;
@@ -46,6 +48,9 @@ use PHPUnit\Framework\TestCase;
  * freeze - throws it away. The test-only rotation (HIL-1858) brings the rotation by age to now.
  * A start records the end of an earlier master launch only by its free marker (HIL-2742); the lock
  * of a living master is held here by a second descriptor of this process.
+ * Under a key of the writer the journal reports how far it is loaded (HIL-2845). The steps of those
+ * cases are counted from the real moment, because the agent stamps a batch by the real clock. A
+ * batch whose file must be due at one step and not at another goes into the directory with a moment.
  */
 final class AnalyticsJournalAgentTest extends TestCase
 {
@@ -56,6 +61,14 @@ final class AnalyticsJournalAgentTest extends TestCase
     private const string RUN_KEY = '0123456789abcdef0123456789abcdef';
 
     private const string OTHER_RUN_KEY = 'fedcba9876543210fedcba9876543210';
+
+    private const string WATCH_KEY = '00112233445566778899aabbccddeeff';
+
+    private const string OTHER_WATCH_KEY = 'ffeeddccbbaa99887766554433221100';
+
+    private const int CUT_PERIOD_MS = 10_000;
+
+    private const int WRITER_SILENCE_MS = 15_000;
 
     private string $root = '';
 
@@ -715,14 +728,278 @@ final class AnalyticsJournalAgentTest extends TestCase
         self::assertSame([self::RUN_KEY], array_column($this->runEnds(), AnalyticsJournalRecord::KEY_RUN_KEY));
     }
 
+    public function testAQuietJournalAsksForAKeyAndThenReportsItselfEveryPeriod(): void
+    {
+        $agent = $this->startedAgent();
+        $start = $this->nowMs();
+
+        $agent->step($start);
+        self::assertEquals([$this->ready()], $this->sent());
+        $agent->step($start + self::WRITER_SILENCE_MS - 1);
+        self::assertSame([], $this->sent());
+        $agent->step($start + self::WRITER_SILENCE_MS);
+        self::assertEquals([$this->ready()], $this->sent());
+
+        // A read without a key is an exchange, and still nothing to report under.
+        $this->read($agent, '', 0);
+        self::assertSame('', $this->portion()->file);
+        $heard = $start + self::WRITER_SILENCE_MS + 1;
+        $agent->step($heard);
+        self::assertSame([], $this->sent());
+        $agent->step($heard + self::WRITER_SILENCE_MS);
+        self::assertEquals([$this->ready()], $this->sent());
+
+        $this->read($agent, '', 0, self::WATCH_KEY);
+        self::assertSame('', $this->portion()->file);
+        $first = $heard + self::WRITER_SILENCE_MS + 1;
+        $agent->step($first);
+        self::assertEquals([$this->progress($first, true)], $this->sent());
+        $agent->step($first + self::CUT_PERIOD_MS - 1);
+        self::assertSame([], $this->sent());
+        $agent->step($first + self::CUT_PERIOD_MS);
+        self::assertEquals([$this->progress($first + self::CUT_PERIOD_MS, true)], $this->sent());
+        self::assertSame([], $this->files(), 'silence is reported without writing anything');
+    }
+
+    public function testAQueueIsReportedAtTheMomentOfItsCutWhileLaterFilesKeepComing(): void
+    {
+        [$first] = $this->leaveReadyFiles(1);
+        $journal = new AnalyticsJournalDirectory($this->path, self::NODE);
+        $agent = $this->startedAgent(journal: $journal);
+        $this->append($agent, ['{"t":"before the cut"}']);
+        $this->read($agent, '', 0, self::WATCH_KEY);
+        self::assertEquals([$this->ready()], array_slice($this->sent(), 0, 1));
+        $cut = $this->nowMs();
+        $agent->step($cut);
+        $this->append($agent, ['{"t":"after the cut"}']);
+        $this->confirm($agent, $first, self::WATCH_KEY);
+        $this->confirm($agent, substr($this->files()[0], 0, -strlen('.open')) . '.jsonl', self::WATCH_KEY);
+        self::assertSame([], $this->sent(), 'the file open at the cut is waited for, and its name is no file to confirm yet');
+
+        // A period later the file is ready; the unfinished cut is not replaced by a newer one.
+        $agent->step($cut + self::CUT_PERIOD_MS);
+        self::assertEquals([$this->ready()], $this->sent());
+        [$second] = $this->files();
+        $journal->append(['{"t":"the next file"}'], 1, $cut + self::CUT_PERIOD_MS);
+        $this->confirm($agent, $second, self::WATCH_KEY);
+        self::assertEquals([$this->progress($cut, false)], $this->sent());
+        self::assertCount(1, $this->files(), 'the later file is there and does not hold the report');
+
+        $next = $cut + self::CUT_PERIOD_MS + 1;
+        $agent->step($next);
+        self::assertSame([], $this->sent());
+        $agent->step($next + self::CUT_PERIOD_MS);
+        self::assertEquals([$this->ready()], $this->sent());
+        $this->confirm($agent, $this->files()[0], self::WATCH_KEY);
+        self::assertEquals([$this->progress($next, false)], $this->sent());
+    }
+
+    public function testOnlyTheReceiptsOfTheCutFilesUnderTheirKeySettleIt(): void
+    {
+        [$first, $second] = $this->leaveReadyFiles(2);
+        $journal = new AnalyticsJournalDirectory($this->path, self::NODE);
+        $agent = $this->startedAgent(journal: $journal);
+        $this->read($agent, '', 0, self::WATCH_KEY);
+        $this->sent();
+        $cut = $this->nowMs();
+        $agent->step($cut);
+
+        $this->confirm($agent, $first);
+        $this->confirm($agent, $first, self::OTHER_WATCH_KEY);
+        self::assertSame([$first, $second], $this->files(), 'a receipt of another exchange deletes nothing');
+        $this->confirm($agent, '000000000009-0123456789abcdef.jsonl', self::WATCH_KEY);
+        $journal->append(['{"t":"late"}'], 1, $cut);
+        $agent->step($cut + self::CUT_PERIOD_MS);
+        self::assertEquals([$this->ready()], $this->sent());
+        $this->confirm($agent, $this->files()[2], self::WATCH_KEY);
+        $this->confirm($agent, $first, self::WATCH_KEY);
+        $this->confirm($agent, $first, self::WATCH_KEY);
+        self::assertSame([$second], $this->files());
+        self::assertSame([], $this->sent());
+
+        // The writer is called again only after it has been silent, and a foreign receipt is silence.
+        $heard = $cut + self::CUT_PERIOD_MS + 1;
+        $agent->step($heard);
+        $agent->step($heard + self::WRITER_SILENCE_MS - 1);
+        self::assertSame([], $this->sent());
+        $agent->step($heard + self::WRITER_SILENCE_MS);
+        self::assertEquals([$this->ready()], $this->sent());
+        $this->confirm($agent, $second, self::OTHER_WATCH_KEY);
+        $agent->step($heard + 2 * self::WRITER_SILENCE_MS);
+        self::assertEquals([$this->ready()], $this->sent());
+        $this->read($agent, $second, 0, self::WATCH_KEY);
+        self::assertTrue($this->portion()->complete);
+        $agent->step($heard + 3 * self::WRITER_SILENCE_MS);
+        self::assertSame([], $this->sent(), 'a file read to its end is not a file confirmed');
+
+        $this->confirm($agent, $second, self::WATCH_KEY);
+        self::assertEquals([$this->progress($cut, false)], $this->sent());
+        $this->confirm($agent, $second, self::WATCH_KEY);
+        self::assertSame([], $this->sent());
+    }
+
+    /** The next write begins a vanished open file anew under its name, so the receipt of that name does not prove the lines it lost. */
+    public function testAReceiptOfAnOpenFileThatVanishedAndWasBegunAnewReportsNothing(): void
+    {
+        $journal = new AnalyticsJournalDirectory($this->path, self::NODE);
+        $agent = $this->startedAgent(journal: $journal);
+        $cut = $this->nowMs();
+        $journal->append(['{"t":"before the cut"}'], 1, $cut);
+        $this->read($agent, '', 0, self::WATCH_KEY);
+        $this->portion();
+        $agent->step($cut);
+        [$open] = $this->files();
+
+        unlink($this->path . '/' . $open);
+        $journal->append(['{"t":"after the cut"}'], 1, $cut + 1);
+        $agent->step($cut + self::CUT_PERIOD_MS);
+        self::assertEquals([$this->ready()], $this->sent());
+        self::assertSame([substr($open, 0, -strlen('.open')) . '.jsonl'], $this->files());
+        $this->confirm($agent, $this->files()[0], self::WATCH_KEY);
+        self::assertSame([], $this->files());
+        self::assertSame([], $this->sent(), 'every name of the cut is struck off, and its bytes do not add up');
+
+        // The cut is gone: no later one is taken over the missing bytes, and none waits for the writer.
+        $agent->step($cut + 2 * self::CUT_PERIOD_MS);
+        $agent->step($cut + 2 * self::CUT_PERIOD_MS + self::WRITER_SILENCE_MS);
+        self::assertSame([], $this->sent());
+        self::assertSame(1, substr_count($this->agentLog(), 'vanished without a receipt'));
+    }
+
+    public function testAnOpenLossHoldsTheCutUntilItsLineIsInAFile(): void
+    {
+        $agent = $this->startedAgent();
+        $this->append($agent, [], 0, [new AnalyticsLossCount(AnalyticsLossReason::PAYLOAD_DROPPED, 1, 10, 20)]);
+        $this->read($agent, '', 0, self::WATCH_KEY);
+        $this->portion();
+        $start = $this->nowMs();
+        $agent->step($start);
+        self::assertSame([], $this->sent(), 'the journal is empty, and the loss is not in it');
+
+        $closed = $start + AnalyticsJournalLosses::QUIET_MS;
+        $agent->step($closed);
+        self::assertEquals([$this->ready()], $this->sent(), 'the cut is taken and waits');
+        $agent->step($closed + self::CUT_PERIOD_MS);
+        self::assertEquals([$this->ready()], $this->sent());
+        self::assertContains(AnalyticsJournalRecord::TYPE_LOSS, array_column($this->journalRecords(), AnalyticsJournalRecord::KEY_TYPE));
+        $this->confirm($agent, $this->readyFiles()[0], self::WATCH_KEY);
+        self::assertEquals([$this->progress($closed, false)], $this->sent());
+    }
+
+    public function testAFailureOrAVanishedFileIsNotSilence(): void
+    {
+        $agent = $this->startedAgent();
+        $this->read($agent, '', 0, self::WATCH_KEY);
+        $this->portion();
+        $moment = $this->nowMs();
+        $agent->step($moment);
+        self::assertEquals([$this->progress($moment, true)], $this->sent());
+
+        // The listing of the cut itself fails.
+        rename($this->path, $this->path . '-aside');
+        $moment += self::CUT_PERIOD_MS;
+        $agent->step($moment);
+        rename($this->path . '-aside', $this->path);
+        self::assertSame([], $this->sent());
+        self::assertStringContainsString('cannot list the files of a checkpoint', $this->agentLog());
+        $moment += self::CUT_PERIOD_MS;
+        $agent->step($moment);
+        self::assertEquals([$this->progress($moment, true)], $this->sent());
+
+        // A read fails: the directory is back and empty, and the failure stands until a read works.
+        rename($this->path, $this->path . '-aside');
+        $this->read($agent, '', 0, self::WATCH_KEY);
+        rename($this->path . '-aside', $this->path);
+        $moment += self::CUT_PERIOD_MS;
+        $agent->step($moment);
+        self::assertSame([], $this->sent());
+        $this->read($agent, '', 0, self::WATCH_KEY);
+        $this->portion();
+        $agent->step(++$moment);
+        self::assertEquals([$this->progress($moment, true)], $this->sent());
+
+        // Descriptions could not be written: no event is lost with them, so no loss holds the cut.
+        rename($this->path, $this->path . '-aside');
+        $this->append($agent, ['{"t":"description"}'], 0);
+        rename($this->path . '-aside', $this->path);
+        $moment += self::CUT_PERIOD_MS;
+        $agent->step($moment);
+        self::assertSame([], $this->sent());
+
+        // The next batch is written, and its file cannot be made ready until the name is free.
+        $this->append($agent, ['{"t":"a"}']);
+        $blocked = $this->path . '/' . substr($this->files()[0], 0, -strlen('.open')) . '.jsonl';
+        mkdir($blocked);
+        $agent->step(++$moment);
+        rmdir($blocked);
+        $agent->step(++$moment);
+        self::assertEquals([$this->ready()], $this->sent());
+        $this->confirm($agent, $this->files()[0], self::WATCH_KEY);
+        self::assertEquals([$this->progress($moment, false)], $this->sent());
+
+        // A ready file disappears before the next cut could name it.
+        $this->append($agent, ['{"t":"b"}']);
+        $this->command($agent, CliCommands::ANALYTICS_TEST_ROTATE);
+        $this->assertNextIsReadyNotice();
+        $this->consumeReply();
+        unlink($this->path . '/' . $this->files()[0]);
+        $agent->step($moment + self::CUT_PERIOD_MS);
+        self::assertSame([], $this->sent());
+        self::assertStringContainsString('vanished without a receipt', $this->agentLog());
+    }
+
+    public function testARestartAnotherKeyAndAFreezeDropTheCut(): void
+    {
+        $stopped = $this->startedAgent();
+        $this->append($stopped, ['{"t":"a"}']);
+        $this->read($stopped, '', 0, self::WATCH_KEY);
+        $this->portion();
+        $stopped->step($this->nowMs());
+        $stopped->onStop();
+        [$left] = $this->files();
+        $this->confirm($stopped, $left, self::WATCH_KEY);
+        self::assertSame([], $this->sent());
+
+        $agent = $this->startedAgent();
+        self::assertEquals([$this->ready()], $this->sent());
+        $moment = $this->nowMs();
+        $agent->step($moment);
+        $this->confirm($agent, $left, self::WATCH_KEY);
+        self::assertSame([$left], $this->files(), 'the new life has not been read under this key yet');
+        self::assertSame([], $this->sent());
+
+        $this->read($agent, '', 0, self::WATCH_KEY);
+        self::assertSame($left, $this->portion()->file);
+        $agent->step(++$moment);
+        $this->read($agent, '', 0, self::OTHER_WATCH_KEY);
+        self::assertSame($left, $this->portion()->file);
+        $this->confirm($agent, $left, self::WATCH_KEY);
+        self::assertSame([$left], $this->files());
+        $this->confirm($agent, $left, self::OTHER_WATCH_KEY);
+        self::assertSame([], $this->files());
+        self::assertSame([], $this->sent(), 'the cut of the previous key went with it');
+        $agent->step(++$moment);
+        self::assertEquals([$this->progress($moment, true, self::OTHER_WATCH_KEY)], $this->sent());
+
+        $this->freeze(ProtectedModeRuntime::PHASE_ACTIVE);
+        $moment += self::WRITER_SILENCE_MS;
+        $agent->step($moment);
+        self::assertSame([], $this->sent());
+        Hilos::$rt = null;
+        $agent->step(++$moment);
+        self::assertEquals([$this->ready()], $this->sent(), 'the freeze took the key, so the writer is asked for one');
+    }
+
     /**
+     * @param ?int $ceilingBytes Ceiling of the journal, null for the default one
+     * @param ?AnalyticsJournalDirectory $journal This case's journal when the case also writes into it itself
      * @return AnalyticsJournalAgent An agent over this case's journal, started
      */
-    private function startedAgent(?int $ceilingBytes = null): AnalyticsJournalAgent
+    private function startedAgent(?int $ceilingBytes = null, ?AnalyticsJournalDirectory $journal = null): AnalyticsJournalAgent
     {
         $agent = new AnalyticsJournalAgent();
         $agent->openJournal(
-            new AnalyticsJournalDirectory($this->path, self::NODE),
+            $journal ?? new AnalyticsJournalDirectory($this->path, self::NODE),
             self::NODE,
             $ceilingBytes ?? AnalyticsSettingsCatalog::DEFAULT_JOURNAL_MAX_BYTES,
         );
@@ -774,15 +1051,94 @@ final class AnalyticsJournalAgentTest extends TestCase
      * @param AnalyticsJournalAgent $agent Agent to ask
      * @param string $file File to read, '' for the oldest
      * @param int $offset Offset to read from
+     * @param ?string $watchKey Key of the exchange, null for a writer that gives none
      * @throws HilosException When the frame cannot be handled
      */
-    private function read(AnalyticsJournalAgent $agent, string $file, int $offset): void
+    private function read(AnalyticsJournalAgent $agent, string $file, int $offset, ?string $watchKey = null): void
     {
         $agent->onSignalAgent(
-            new AgentSignalData(data: new AnalyticsJournalReadSignalData(self::NODE, $file, $offset)),
+            new AgentSignalData(data: new AnalyticsJournalReadSignalData(self::NODE, $file, $offset, $watchKey)),
             self::SENDER,
             HilosSignalConstants::ANALYTICS_JOURNAL_READ,
         );
+    }
+
+    /**
+     * @param AnalyticsJournalAgent $agent Agent whose file is in the database
+     * @param string $file Ready file to confirm
+     * @param ?string $watchKey Key of the exchange, null for a writer that gives none
+     */
+    private function confirm(AnalyticsJournalAgent $agent, string $file, ?string $watchKey = null): void
+    {
+        $agent->onSignalAgent(
+            new AgentSignalData(data: new AnalyticsJournalLoadedSignalData(self::NODE, $file, $watchKey)),
+            self::SENDER,
+            HilosSignalConstants::ANALYTICS_JOURNAL_LOADED,
+        );
+    }
+
+    /**
+     * Leaves ready files of an earlier life, one event in each.
+     *
+     * @param int $count Files to leave
+     * @return list<string> Their names, in order
+     */
+    private function leaveReadyFiles(int $count): array
+    {
+        $previous = new AnalyticsJournalDirectory($this->path, self::NODE);
+        $previous->start();
+        for ($i = 0; $i < $count; $i++) {
+            $previous->append(['{"t":"a"}'], 1, 1);
+            $previous->rotate(1);
+        }
+
+        return $this->files();
+    }
+
+    /**
+     * Takes everything the agent queued to the writer.
+     *
+     * @return list<SignalDataInterface> Payloads in the order they were sent
+     */
+    private function sent(): array
+    {
+        $sent = [];
+        while (($signal = Hilos::$sr?->getNextQueuedSignal()) !== null) {
+            self::assertInstanceOf(AgentSignalData::class, $signal->data);
+            self::assertNotNull($signal->data->data);
+            self::assertSame(match ($signal->data->data::class) {
+                AnalyticsJournalReadySignalData::class => HilosSignalConstants::ANALYTICS_JOURNAL_READY,
+                AnalyticsJournalProgressSignalData::class => HilosSignalConstants::ANALYTICS_JOURNAL_PROGRESS,
+                AnalyticsJournalPortionSignalData::class => HilosSignalConstants::ANALYTICS_JOURNAL_PORTION,
+            }, $signal->signalName->getName());
+            $sent[] = $signal->data->data;
+        }
+
+        return $sent;
+    }
+
+    private function ready(): AnalyticsJournalReadySignalData
+    {
+        return new AnalyticsJournalReadySignalData(self::NODE);
+    }
+
+    /**
+     * @param int $throughTs Moment of the cut
+     * @param bool $quiet Whether the journal was empty
+     * @param string $watchKey Key of the exchange
+     * @return AnalyticsJournalProgressSignalData Report this node owes
+     */
+    private function progress(int $throughTs, bool $quiet, string $watchKey = self::WATCH_KEY): AnalyticsJournalProgressSignalData
+    {
+        return new AnalyticsJournalProgressSignalData(self::NODE, $watchKey, $throughTs, $quiet);
+    }
+
+    /**
+     * @return int Current Unix time in milliseconds, the base the steps of a case are counted from
+     */
+    private function nowMs(): int
+    {
+        return (int)floor(microtime(true) * 1000);
     }
 
     /**
@@ -856,6 +1212,14 @@ final class AnalyticsJournalAgentTest extends TestCase
         sort($files);
 
         return $files;
+    }
+
+    /**
+     * @return list<string> Ready files of the journal, sorted
+     */
+    private function readyFiles(): array
+    {
+        return array_values(array_filter($this->files(), AnalyticsJournalDirectory::isReadyName(...)));
     }
 
     /**

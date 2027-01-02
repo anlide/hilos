@@ -34,6 +34,7 @@ final readonly class AnalyticsVisitPublication
      * @param ?int $publishedGeneration Usable generation
      * @param ?int $throughInputId Accepted mark, including zero
      * @param ?int $coveredThroughTs Inclusive time coverage when proven
+     * @param ?int $throughLossId Last registered loss it accounts for, including zero, null if it was published without one
      * @param ?bool $incomplete Whether any history lacks connection evidence
      * @param ?bool $undecided Whether any history omits disputed visits
      * @param ?int $visitCount Exact total when decidable
@@ -48,6 +49,7 @@ final readonly class AnalyticsVisitPublication
         public ?int $publishedGeneration = null,
         public ?int $throughInputId = null,
         public ?int $coveredThroughTs = null,
+        public ?int $throughLossId = null,
         public ?bool $incomplete = null,
         public ?bool $undecided = null,
         public ?int $visitCount = null,
@@ -91,6 +93,7 @@ final readonly class AnalyticsVisitPublication
             $head->publishedGeneration,
             $head->throughInputId,
             $head->coveredThroughTs,
+            $head->throughLossId,
             $version?->incomplete ?? false,
             $version?->undecided ?? false,
             $version?->undecided ? null : (int)($version !== null),
@@ -106,7 +109,7 @@ final readonly class AnalyticsVisitPublication
     public static function forPeriods(AnalyticsVisitHead $head, bool $incomplete, bool $undecided): self
     {
         return new self(
-            self::READY, $head, $head->publishedGeneration, $head->throughInputId, $head->coveredThroughTs,
+            self::READY, $head, $head->publishedGeneration, $head->throughInputId, $head->coveredThroughTs, $head->throughLossId,
             $incomplete, $undecided,
         );
     }
@@ -132,7 +135,7 @@ final readonly class AnalyticsVisitPublication
             $count += count($records[$sessionId]);
         }
         return new self(
-            self::READY, $head, $head->publishedGeneration, $head->throughInputId, $head->coveredThroughTs,
+            self::READY, $head, $head->publishedGeneration, $head->throughInputId, $head->coveredThroughTs, $head->throughLossId,
             $incomplete, $undecided, $undecided ? null : $count, $snapshots, $records, $events, $anchors,
         );
     }

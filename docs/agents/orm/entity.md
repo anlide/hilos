@@ -194,7 +194,9 @@ cannot give. `EntitySchemaAudit::auditTableCoverage()` asks the opposite questio
 `BASE TABLE` of the live schema must be the table of an audited Entity, or a table
 declared to have none. The framework declares its own in
 `Hilos\Database\Schema\FrameworkTablesWithoutEntity`. These include `migration`,
-the raw analytics facts and the visit input marks. The
+the raw analytics facts, the visit input marks and the
+[proven progress](../architecture/analytics.md#proven-progress-of-a-journal) of each
+node's analytics journal. The
 [visit result tables](../architecture/analytics.md#visit-storage) have the Entities
 listed in `AnalyticsTables::VISIT_ENTITIES` and share the analytics stub pair. Framework Entities map the six journal tables and the
 batch table in the built-in `change_log` binding (schema index 1, row connection 0).

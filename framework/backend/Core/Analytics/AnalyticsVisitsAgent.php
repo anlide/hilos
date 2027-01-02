@@ -257,6 +257,12 @@ final class AnalyticsVisitsAgent extends AbstractAgent implements PlacementAware
     /**
      * A notice can end an idle wait. A failed pass always observes its retry delay.
      *
+     * Nothing tells the agent that the proof of the journals or the losses moved: the first pass and
+     * the pass after each pause read them with the input, in one snapshot. Whatever moved during a
+     * pass or a pause therefore reaches the next pass together. A pass that finds all three
+     * boundaries where the publication has them still publishes when the liveness of a connection
+     * changed a history.
+     *
      * @param AnalyticsVisitAuthority $owner Right installed on this dispatch
      */
     private function advancePublication(AnalyticsVisitAuthority $owner): void

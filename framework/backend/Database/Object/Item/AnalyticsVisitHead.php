@@ -30,6 +30,7 @@ use Hilos\Database\Object\Collection\AnalyticsVisitHeads as ObjectAnalyticsVisit
  * @property ?int $publishedAttempt
  * @property ?int $throughInputId
  * @property ?int $coveredThroughTs
+ * @property ?int $throughLossId
  * @property int $nextVisitNo
  * @property ?string $restoreAttemptId
  * @property ?string $restoreFreezeId
@@ -56,6 +57,7 @@ class AnalyticsVisitHead extends Object_
     public const string publishedAttempt = 'publishedAttempt';
     public const string throughInputId = 'throughInputId';
     public const string coveredThroughTs = 'coveredThroughTs';
+    public const string throughLossId = 'throughLossId';
     public const string nextVisitNo = 'nextVisitNo';
     public const string restoreAttemptId = 'restoreAttemptId';
     public const string restoreFreezeId = 'restoreFreezeId';
@@ -104,6 +106,7 @@ class AnalyticsVisitHead extends Object_
             self::publishedAttempt => $this->entity->published_attempt,
             self::throughInputId => $this->entity->through_input_id,
             self::coveredThroughTs => $this->entity->covered_through_ts,
+            self::throughLossId => $this->entity->through_loss_id,
             self::nextVisitNo => $this->entity->next_visit_no,
             self::restoreAttemptId => $this->entity->restore_attempt_id,
             self::restoreFreezeId => $this->entity->restore_freeze_id,
@@ -136,6 +139,7 @@ class AnalyticsVisitHead extends Object_
             self::publishedAttempt => $this->entity->published_attempt = $value,
             self::throughInputId => $this->entity->through_input_id = $value,
             self::coveredThroughTs => $this->entity->covered_through_ts = $value,
+            self::throughLossId => $this->entity->through_loss_id = $value,
             self::nextVisitNo => $this->entity->next_visit_no = $value,
             self::restoreAttemptId => $this->entity->restore_attempt_id = $value,
             self::restoreFreezeId => $this->entity->restore_freeze_id = $value,
@@ -164,6 +168,7 @@ class AnalyticsVisitHead extends Object_
             self::publishedAttempt => $this->entity->published_attempt,
             self::throughInputId => $this->entity->through_input_id,
             self::coveredThroughTs => $this->entity->covered_through_ts,
+            self::throughLossId => $this->entity->through_loss_id,
             self::nextVisitNo => $this->entity->next_visit_no,
             self::restoreAttemptId => $this->entity->restore_attempt_id,
             self::restoreFreezeId => $this->entity->restore_freeze_id,

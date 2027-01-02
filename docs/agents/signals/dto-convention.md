@@ -337,7 +337,7 @@ agent.
 
 `FrameworkSignalDeliveryTest::UNCONFIRMED` is the framework guard: every
 framework payload implementing this marker must have a snapshot entry that
-states why a later signal replaces a lost one. The snapshot names four
+states why a later signal replaces a lost one. The snapshot names five
 payloads.
 `DaemonMasterMeasurementsSignalData`: the next measurement is a fresh,
 complete snapshot.
@@ -346,6 +346,8 @@ complete snapshot.
 ends a lost cancel.
 `LogsIndexWatchSignalData`: the viewer count is renewed on a timer within its
 lease.
+`AnalyticsJournalProgressSignalData`: the next report of a node's analytics
+journal covers everything up to its own, later moment.
 
 ## Indexed agent signal DTOs
 

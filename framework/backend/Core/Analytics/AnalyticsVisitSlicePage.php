@@ -16,6 +16,7 @@ final readonly class AnalyticsVisitSlicePage
      * @param ?int $publishedGeneration Verified publication
      * @param ?int $throughInputId Accepted input mark, including zero
      * @param ?int $coveredThroughTs Inclusive time coverage when independently proven
+     * @param ?int $throughLossId Last registered loss the publication accounts for, including zero, null if it was published without one
      * @param ?AnalyticsVisitSlicePosition $next Resume after the last row when another state exists
      * @param AnalyticsVisitSliceRow ...$rows Ordered states from the same snapshot
      */
@@ -25,6 +26,7 @@ final readonly class AnalyticsVisitSlicePage
         public ?int $publishedGeneration = null,
         public ?int $throughInputId = null,
         public ?int $coveredThroughTs = null,
+        public ?int $throughLossId = null,
         public ?AnalyticsVisitSlicePosition $next = null,
         AnalyticsVisitSliceRow ...$rows,
     ) {

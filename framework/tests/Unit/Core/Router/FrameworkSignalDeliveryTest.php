@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Core\Router;
 
+use Hilos\Core\Analytics\DTO\AnalyticsJournalProgressSignalData;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\UnconfirmedSignalData;
 use Hilos\DaemonSection\DTO\DaemonMasterMeasurementsSignalData;
@@ -22,6 +23,7 @@ final class FrameworkSignalDeliveryTest extends TestCase
         NodeLogIndexSignalData::class => "The next report carries the node's whole log index.",
         DaemonPictureWatchSignalData::class => 'The watch is renewed on a timer, and its lease ends a lost cancel.',
         LogsIndexWatchSignalData::class => 'The viewer count is renewed on a timer within its lease.',
+        AnalyticsJournalProgressSignalData::class => 'The next report covers everything up to its own, later moment.',
     ];
 
     /** Each unconfirmed framework payload must have a reason in the snapshot. */

@@ -1847,6 +1847,7 @@ project" — activation is not declarative, so there is nothing to ask:
 | `AbstractDeliveryChannelAgent::freezeSilencesDeliveries()` | must the durable deliveries go quiet? |
 | `AnalyticsCollector::isHeld()` | must the collector record nothing and throw its batch away? |
 | `AnalyticsJournalAgent::onStop()` | is this stop the freeze's, so the node's journal goes with its lost events counted? |
+| `AnalyticsJournalAgent::step()` | must the journal stop [proving itself loaded](analytics.md#proven-progress-of-a-journal), since the database may be replaced? |
 | `AbstractHilosMaintenancePage` / `AbstractHilosIndexAgent` | what state should the Maintenance section show and push after RT sync? |
 | `HilosMaintenanceNodesTable` | what node reports and current round facts belong in this table window? |
 | `WorkerServer::getProtectedModeAgentDiagnostics()` | what is this node holding stopped, which types stay running, and is the start gate closed? |

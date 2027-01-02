@@ -368,13 +368,13 @@ final class AnalyticsUpgradeIntegrationTest extends FrameworkIntegrationTestCase
 
     /**
      * @param list<string> $tables Tables to read
-     * @return array<string, list<array<string, ?string>>> Every row, by table name
+     * @return array<string, list<array<string, ?string>>> Every row ordered by its key, the first column, by table name
      */
     private function rowsOf(array $tables): array
     {
         $rows = [];
         foreach ($tables as $table) {
-            $rows[$table] = $this->select("SELECT * FROM `{$table}` ORDER BY `id`");
+            $rows[$table] = $this->select("SELECT * FROM `{$table}` ORDER BY 1");
         }
 
         return $rows;

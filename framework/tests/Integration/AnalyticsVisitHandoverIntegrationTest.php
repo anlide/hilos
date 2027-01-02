@@ -76,6 +76,8 @@ use stdClass;
 /** Two real connections share the primary schema. The insert and publication boundaries are shorter than a stand tick. */
 final class AnalyticsVisitHandoverIntegrationTest extends AnalyticsVisitWriterIntegrationTestCase
 {
+    private const string LOSS = "INSERT INTO hilos_analytics_loss (node_id, reason, event_count, from_ts, to_ts) VALUES ('west', 'restore', 1, 0, 5)";
+
     /**
      * The peer commits after the ordinary read and before the first insert.
      * Term 10 and dispatch 2 would succeed if the losing claim switched to the winner.
@@ -245,16 +247,17 @@ final class AnalyticsVisitHandoverIntegrationTest extends AnalyticsVisitWriterIn
             $initial->ownerEpoch, $initial->ownerKey,
         ]);
         self::assertMatchesRegularExpression('/^[a-f0-9]{32}$/', $initial->ownerKey);
-        self::assertSame([1, 1, 60000, 'waiting', 0, null, null, null, null, 1], [
+        self::assertSame([1, 1, 60000, 'waiting', 0, null, null, null, null, null, 1], [
             $initial->attempt, $initial->ruleVersion, $initial->gapMs, $initial->phase, $initial->buildGeneration,
-            $initial->publishedGeneration, $initial->publishedAttempt, $initial->throughInputId, $initial->coveredThroughTs, $initial->nextVisitNo,
+            $initial->publishedGeneration, $initial->publishedAttempt, $initial->throughInputId, $initial->coveredThroughTs,
+            $initial->throughLossId, $initial->nextVisitNo,
         ]);
         $successor = new AnalyticsVisitStart(new PlacementId('east', 8, 1), 2, self::NEXT_MASTER);
         $admission = new VisitAdmissionFixture($successor->prepareClaim()->claimId, freshPlace: true);
         Database::sql(
             "UPDATE hilos_analytics_visit_head SET attempt = 3, rule_version = 2, gap_ms = 90000, phase = 'ready',
              build_generation = 8, published_generation = 8, published_attempt = 3,
-             through_input_id = 71, covered_through_ts = 0, next_visit_no = 44",
+             through_input_id = 71, covered_through_ts = 0, through_loss_id = 6, next_visit_no = 44",
             index: self::PEER,
         );
         $captured = Database::transaction(DatabaseNames::PRIMARY, static fn () => $first->lockForBuild(3, 8));
@@ -279,9 +282,10 @@ final class AnalyticsVisitHandoverIntegrationTest extends AnalyticsVisitWriterIn
             $after->leaderNodeId, $after->placementTerm, $after->placementSequence, $after->masterStart,
             $after->startSequence, $after->ownerEpoch, $after->ownerKey,
         ]);
-        self::assertSame([3, 2, 90000, 'ready', 8, 8, 3, 71, 0, 44], [
+        self::assertSame([3, 2, 90000, 'ready', 8, 8, 3, 71, 0, 6, 44], [
             $after->attempt, $after->ruleVersion, $after->gapMs, $after->phase, $after->buildGeneration,
-            $after->publishedGeneration, $after->publishedAttempt, $after->throughInputId, $after->coveredThroughTs, $after->nextVisitNo,
+            $after->publishedGeneration, $after->publishedAttempt, $after->throughInputId, $after->coveredThroughTs,
+            $after->throughLossId, $after->nextVisitNo,
         ]);
         self::assertSame($first->ownerKey, $captured->ownerKey);
         $this->assertRefused(static fn () => Database::transaction(DatabaseNames::PRIMARY, static fn () => $first->lockForNewAttempt()));
@@ -344,7 +348,7 @@ final class AnalyticsVisitHandoverIntegrationTest extends AnalyticsVisitWriterIn
         self::assertClosedIntervals($abandoned->id, 0, 100);
         self::assertSame(2, (int)Database::sql('SELECT COUNT(*) AS n FROM hilos_analytics_visit_slice', index: self::PEER)->field('n'));
         $replacement = self::writer(3);
-        $next = AnalyticsVisitPublisher::start($replacement);
+        $next = self::startCovered($replacement, 70_000);
         self::assertSame(AnalyticsVisitStep::More, $next->step());
         self::assertCount(0, Hilos::$db->analyticsVisitSnapshots->stagedSessions(1, 0));
         self::assertSame(0, Hilos::$db->analyticsVisitSlices->countForSnapshot($abandoned->id));
@@ -357,18 +361,36 @@ final class AnalyticsVisitHandoverIntegrationTest extends AnalyticsVisitWriterIn
         $previous = $versions->forSession(1, 2);
         Database::sql('UPDATE hilos_analytics_ws_connection SET closed_ts = 75 WHERE browser_session_id = 1');
         Database::sql('INSERT INTO hilos_analytics_visit_input (kind, browser_session_id) VALUES (?, 1)', [AnalyticsVisitInputBatch::SESSION]);
-        $update = AnalyticsVisitPublisher::start($replacement);
+        Database::sql(self::LOSS);
+        $input = AnalyticsVisitInput::latestId();
+        $update = self::startCovered($replacement, 80_000);
         self::assertSame(AnalyticsVisitStep::More, $update->step());
-        self::assertSame(AnalyticsVisitStep::Published, $update->step());
+        self::assertBoundaries([2, 70_000, 0, 0, 0]);
+        $switched = false;
+        Hilos::$db->analyticsVisitHeads->setItemActionsClass(VisitLostSwitchActions::class);
+        VisitLostSwitchActions::$afterWrite = static function () use ($input, &$switched): void {
+            self::assertBoundaries([3, 80_000, $input, $input, 1], peer: [2, 70_000, 0, 0, 0]);
+            $switched = true;
+        };
+        try {
+            self::assertSame(AnalyticsVisitStep::Published, $update->step());
+        } finally {
+            VisitLostSwitchActions::$afterWrite = null;
+            Hilos::$db->analyticsVisitHeads->setItemActionsClass(AnalyticsVisitHeadActions::class);
+        }
+        self::assertTrue($switched);
+        self::assertBoundaries([3, 80_000, $input, $input, 1]);
         $current = $versions->forSession(1, 3);
         self::assertNotSame($previous->id, $current->id);
         $successor = self::writer(4);
         $this->assertRefused($update->step(...));
+        self::assertBoundaries([3, 80_000, $input, $input, 1]);
         self::assertSame(3, $versions->forSession(1, 2)->untilGeneration);
         self::assertNull($versions->forSession(1, 3)->untilGeneration);
         self::assertClosedIntervals($previous->id, 0, 100);
         self::assertClosedIntervals($current->id, 0, 75);
         self::complete(AnalyticsVisitPublisher::start($successor), false);
+        self::assertBoundaries([3, 80_000, $input, $input, 1]);
         self::assertNull($versions->forSession(1, 2));
         self::assertSame(0, Hilos::$db->analyticsVisitSlices->countForSnapshot($previous->id));
         self::assertClosedIntervals($current->id, 0, 75);
@@ -711,7 +733,7 @@ final class AnalyticsVisitHandoverIntegrationTest extends AnalyticsVisitWriterIn
     public function testLostSwitchReplyRequiresTheMatchingWholeMarker(bool $purged): void
     {
         $writer = self::writer();
-        $pass = AnalyticsVisitPublisher::start($writer, 0);
+        $pass = self::startCovered($writer, 0);
         Hilos::$db->analyticsVisitHeads->setItemActionsClass(VisitLostSwitchActions::class);
         VisitLostSwitchActions::$afterWrite = static function () use ($purged): void {
             self::assertHeadLocked();
@@ -745,7 +767,7 @@ final class AnalyticsVisitHandoverIntegrationTest extends AnalyticsVisitWriterIn
         }
         self::assertFalse(Database::hasOpenTransactions());
         self::assertSame('ready', Hilos::$db->analyticsVisitHeads[1]->phase);
-        self::complete(AnalyticsVisitPublisher::start(self::writer(2), 0), $purged);
+        self::complete(self::startCovered(self::writer(2), 0), $purged);
         $head = Hilos::$db->analyticsVisitHeads[1];
         self::assertSame($purged ? 2 : 1, $head->publishedGeneration);
         self::assertSame(0, $head->throughInputId);
@@ -777,14 +799,17 @@ final class AnalyticsVisitHandoverIntegrationTest extends AnalyticsVisitWriterIn
         Database::sql("INSERT INTO hilos_analytics_browser_session (session_token, first_seen_ts, last_seen_ts) VALUES ('one', 0, 0)");
         Database::sql("INSERT INTO hilos_analytics_ws_connection (browser_session_id, accept_key, node_id, opened_ts, closed_ts)
             VALUES (1, 'one', 'west', 0, 10)");
-        self::complete(AnalyticsVisitPublisher::start($writer));
+        self::complete(self::startCovered($writer, 70_000));
         $versions = Hilos::$db->analyticsVisitSnapshots;
         $old = $versions->forSession(1, 1);
         if ($publish) {
             Database::sql('UPDATE hilos_analytics_ws_connection SET closed_ts = 12 WHERE id = 1');
             Database::sql("INSERT INTO hilos_analytics_visit_input (id, kind, browser_session_id) VALUES (7, 'session', 1)");
+            Database::sql(self::LOSS);
         }
-        $pass = AnalyticsVisitPublisher::start($writer);
+        $covered = $publish ? 80_000 : 70_000;
+        $loss = $publish ? 1 : 0;
+        $pass = self::startCovered($writer, $covered);
         if ($publish) {
             self::assertSame(AnalyticsVisitStep::More, $pass->step());
         }
@@ -795,9 +820,10 @@ final class AnalyticsVisitHandoverIntegrationTest extends AnalyticsVisitWriterIn
         self::assertSame($publish, $old->id !== $current->id);
         $observed = false;
         Hilos::$db->analyticsVisitHeads->setItemActionsClass(VisitLostSwitchActions::class);
-        VisitLostSwitchActions::$afterWrite = static function () use ($change, $generation, $through, $end, $current, &$observed): void {
-            self::assertSame(1, (int)Database::sql('SELECT published_generation FROM hilos_analytics_visit_head', index: self::PEER)
-                ->field('published_generation'));
+        VisitLostSwitchActions::$afterWrite = static function () use (
+            $change, $generation, $through, $covered, $loss, $end, $current, &$observed,
+        ): void {
+            self::assertBoundaries([$generation, $covered, $through, $through, $loss], peer: [1, 70_000, 0, 0, 0]);
             if ($change === 'rollback') {
                 self::assertSame(2, Hilos::$db->analyticsVisitHeads[1]->publishedGeneration);
                 self::assertSame(0, Hilos::$db->analyticsVisitSnapshots->marker(2)->cubeSliceCount);
@@ -812,15 +838,17 @@ final class AnalyticsVisitHandoverIntegrationTest extends AnalyticsVisitWriterIn
             $readCommitted = static fn (): array => array_map(
                 static fn (array $row): array => array_map(static fn ($value) => $value === null ? null : (int)$value, array_values($row)),
                 Database::sql('SELECT h.attempt, h.published_attempt, h.build_generation, h.published_generation, h.through_input_id,
-                        m.observed_input_id, h.covered_through_ts, m.cube_slice_count, s.id, s.cube_slice_count AS n, c.valid_from_ts
+                        m.observed_input_id, h.covered_through_ts, h.through_loss_id, m.cube_slice_count, s.id, s.cube_slice_count AS n,
+                        c.valid_from_ts
                     FROM hilos_analytics_visit_head h
                     JOIN hilos_analytics_visit_snapshot m ON m.browser_session_id IS NULL AND m.from_generation = h.published_generation
                     JOIN hilos_analytics_visit_snapshot s ON s.browser_session_id = 1 AND s.from_generation <= h.published_generation
                         AND (s.until_generation IS NULL OR s.until_generation > h.published_generation)
                     JOIN hilos_analytics_visit_slice c ON c.snapshot_id = s.id ORDER BY c.valid_from_ts', index: self::PEER)->rows(),
             );
-            $expected = [1, 1, 2, $generation, $through, $through, null, 0, $current->id, 2];
+            $expected = [1, 1, 2, $generation, $through, $through, $covered, $loss, 0, $current->id, 2];
             self::assertSame([[...$expected, 0], [...$expected, $end]], $readCommitted());
+            self::assertBoundaries([$generation, $covered, $through, $through, $loss]);
             $observed = true;
             $marker = ' WHERE browser_session_id IS NULL AND from_generation = ?';
             if ($change === 'missing') {
@@ -888,8 +916,9 @@ final class AnalyticsVisitHandoverIntegrationTest extends AnalyticsVisitWriterIn
                 $visible->phase, $visible->publishedGeneration, $visible->throughInputId, $visible->snapshots[1]->id,
                 $visible->records[1][0]->visitNo, $visible->records[1][0]->endedTs,
             ]);
+            self::assertBoundaries([1, 70_000, 0, 0, 0]);
         }
-        $covered = $change === 'coverage' ? 0 : null;
+        $covered = $change === 'coverage' ? 0 : $covered;
         $through = $change === 'input' ? 8 : $through;
         if (in_array($change, ['coverage', 'input', 'build'], true)) {
             self::assertSame(['ready', 1, $generation, $through, $covered, $current->id, 1, $end], [
@@ -898,9 +927,10 @@ final class AnalyticsVisitHandoverIntegrationTest extends AnalyticsVisitWriterIn
             ]);
         }
         $repair = in_array($change, ['missing', 'wrong', 'legacy', 'rollback'], true);
-        self::complete(AnalyticsVisitPublisher::start(self::writer(2), $covered), $repair);
+        self::complete(self::startCovered(self::writer(2), $covered), $repair);
         $whole = $reader->read();
         $expected = $repair ? 3 : $generation;
+        self::assertBoundaries([$expected, $covered, $through, $through, $loss]);
         self::assertSame([$change === 'attempt' ? 2 : 1, $expected, $through, 0, $covered, 1, 1, $end, 2], [
             $whole->attempt, $whole->publishedGeneration, $whole->throughInputId, $versions->marker($expected)->cubeSliceCount,
             $whole->coveredThroughTs, $whole->visitCount, $whole->records[1][0]->visitNo, $whole->records[1][0]->endedTs,
@@ -914,6 +944,54 @@ final class AnalyticsVisitHandoverIntegrationTest extends AnalyticsVisitWriterIn
         }
         self::assertClosedIntervals($whole->snapshots[1]->id, 0, $end);
         self::assertSame(2, (int)Database::sql('SELECT COUNT(*) AS n FROM hilos_analytics_visit_snapshot', index: self::PEER)->field('n'));
+    }
+
+    /**
+     * The captured proof stops being the common one when another node is required before the switch. The next pass
+     * counts both nodes, and without a later common moment keeps the published one.
+     *
+     * @param ?int $joined Moment the new node is proven through, null for a node that has proven nothing
+     * @param int $expected Moment of the publication that takes in the new input
+     */
+    #[TestWith([null, 70_000])]
+    #[TestWith([75_000, 75_000])]
+    #[TestWith([80_000, 80_000])]
+    public function testANodeRequiredBeforeTheSwitchRestartsAPassItDoesNotCover(?int $joined, int $expected): void
+    {
+        $writer = self::writer();
+        Database::sql("INSERT INTO hilos_analytics_browser_session (session_token, first_seen_ts, last_seen_ts) VALUES ('one', 0, 0)");
+        Database::sql("INSERT INTO hilos_analytics_ws_connection (browser_session_id, accept_key, node_id, opened_ts, closed_ts)
+            VALUES (1, 'one', 'west', 0, 10)");
+        self::complete(self::startCovered($writer, 70_000));
+        Database::sql('UPDATE hilos_analytics_ws_connection SET closed_ts = 12 WHERE id = 1');
+        Database::sql("INSERT INTO hilos_analytics_visit_input (id, kind, browser_session_id) VALUES (7, 'session', 1)");
+        Database::sql(self::LOSS);
+        $pass = self::startCovered($writer, 80_000);
+        self::assertSame(AnalyticsVisitStep::More, $pass->step());
+        if ($joined === null) {
+            self::requireNode('east');
+        } else {
+            self::proveJournal($joined, 'east');
+        }
+        $versions = Hilos::$db->analyticsVisitSnapshots;
+        $reader = new AnalyticsVisitPublicationReader();
+        if ($joined === null || $joined < 80_000) {
+            self::assertSame(AnalyticsVisitStep::Restart, $pass->step());
+            self::assertFalse(Database::hasOpenTransactions());
+            self::assertNull($versions->marker(2));
+            self::assertBoundaries([1, 70_000, 0, 0, 0]);
+            self::assertSame(['ready', 10], [$reader->read()->state, $reader->read()->records[1][0]->endedTs]);
+            $pass = AnalyticsVisitPublisher::start($writer);
+        }
+        $generation = $pass->buildGeneration;
+        self::complete($pass);
+        self::assertBoundaries([$generation, $expected, 7, 7, 1]);
+        self::assertSame(12, $reader->read()->records[1][0]->endedTs);
+
+        self::proveJournal(90_000);
+        self::proveJournal(85_000, 'east');
+        self::complete(AnalyticsVisitPublisher::start($writer));
+        self::assertBoundaries([$generation + 1, 85_000, 7, 7, 1]);
     }
 
     /** An open transaction on the peer does not lock the primary. A primary rollback releases its own lock. */
@@ -1643,6 +1721,23 @@ final class AnalyticsVisitHandoverIntegrationTest extends AnalyticsVisitWriterIn
         self::assertSame(1, Hilos::$db->analyticsVisitHeads[1]->ownerEpoch);
     }
 
+    /**
+     * @param list<?int> $primary Generation, moment, accepted input, input on its marker and losses the writer's side sees
+     * @param ?list<?int> $peer The same on the other side, null when both must see one publication
+     */
+    private static function assertBoundaries(array $primary, ?array $peer = null): void
+    {
+        foreach ([DatabaseConnectionDefaults::PRIMARY_INDEX => $primary, self::PEER => $peer ?? $primary] as $index => $expected) {
+            $row = Database::sql('SELECT h.published_generation, h.covered_through_ts, h.through_input_id, m.observed_input_id, h.through_loss_id
+                FROM hilos_analytics_visit_head h
+                JOIN hilos_analytics_visit_snapshot m ON m.browser_session_id IS NULL AND m.from_generation = h.published_generation',
+                index: $index)->row();
+            self::assertSame($expected, array_map(
+                static fn (mixed $value): ?int => $value === null ? null : (int)$value, array_values($row ?? []),
+            ), "Connection {$index}");
+        }
+    }
+
     /** A competing transaction must be unable to take the row even before an UPDATE is issued. */
     public static function assertHeadLocked(): void
     {
@@ -1832,10 +1927,11 @@ final class VisitLostSwitchActions extends AnalyticsVisitHeadActions
     /**
      * @param int $cutoffId Last mark
      * @param ?int $coveredThroughTs Proven coverage
+     * @param int $throughLossId Last loss counted by the pass, zero without any
      */
-    public function publish(int $cutoffId, ?int $coveredThroughTs): void
+    public function publish(int $cutoffId, ?int $coveredThroughTs, int $throughLossId): void
     {
-        parent::publish($cutoffId, $coveredThroughTs);
+        parent::publish($cutoffId, $coveredThroughTs, $throughLossId);
         (self::$afterWrite)();
     }
 

@@ -769,7 +769,7 @@ final class AnalyticsVisitOwnershipIntegrationTest extends AnalyticsVisitWriterI
     {
         $writer = self::writer();
         self::loadLegacyDisputes();
-        self::complete(AnalyticsVisitPublisher::start($writer, self::AS_OF));
+        self::complete(self::startCovered($writer, self::AS_OF));
         $versions = Hilos::$db->analyticsVisitSnapshots;
         $head = Hilos::$db->analyticsVisitHeads[1];
         $marker = $versions->publishedMarker($head);
@@ -819,7 +819,7 @@ final class AnalyticsVisitOwnershipIntegrationTest extends AnalyticsVisitWriterI
         self::assertSame([], iterator_to_array($input->candidates($generation)));
         self::assertSame([], iterator_to_array($input->candidates($generation, true)));
         self::assertSame([[1, 2]], iterator_to_array($input->traceCandidates($generation)));
-        $interrupted = AnalyticsVisitPublisher::start($writer, self::AS_OF);
+        $interrupted = self::startCovered($writer, self::AS_OF);
         self::assertSame(AnalyticsVisitStep::More, $interrupted->step());
         $abandoned = $versions->forSession(1, $interrupted->buildGeneration);
         self::assertSame(1, $abandoned->userTraceCount);
@@ -827,7 +827,7 @@ final class AnalyticsVisitOwnershipIntegrationTest extends AnalyticsVisitWriterI
         self::assertSame($marker->id, $versions->publishedMarker(Hilos::$db->analyticsVisitHeads[1])?->id);
         self::assertPeopleUnavailable($reader);
 
-        $retry = AnalyticsVisitPublisher::start($writer, self::AS_OF);
+        $retry = self::startCovered($writer, self::AS_OF);
         do {
             self::assertSame(AnalyticsVisitStep::More, $retry->step());
         } while ($versions->stagedSessions($retry->buildGeneration, 0) !== [1, 2]);
@@ -884,7 +884,7 @@ final class AnalyticsVisitOwnershipIntegrationTest extends AnalyticsVisitWriterI
         self::assertPersonHistory($reader, 12, AnalyticsVisitPublication::READY, false);
         self::assertEquals(new AnalyticsVisitCount(0, true), self::personVisits(12)->total);
         self::complete($retry, false);
-        self::complete(AnalyticsVisitPublisher::start($writer, self::AS_OF), false);
+        self::complete(self::startCovered($writer, self::AS_OF), false);
         self::assertEquals($ready, self::people(pageIndex: 0));
     }
 
@@ -907,7 +907,7 @@ final class AnalyticsVisitOwnershipIntegrationTest extends AnalyticsVisitWriterI
     ): void {
         $writer = self::writer();
         self::loadLegacyDisputes($hasOpening ? $session : null);
-        self::complete(AnalyticsVisitPublisher::start($writer, self::AS_OF));
+        self::complete(self::startCovered($writer, self::AS_OF));
         $versions = Hilos::$db->analyticsVisitSnapshots;
         $head = Hilos::$db->analyticsVisitHeads[1];
         $marker = $versions->publishedMarker($head);
@@ -945,7 +945,7 @@ final class AnalyticsVisitOwnershipIntegrationTest extends AnalyticsVisitWriterI
         self::assertSame([], iterator_to_array($input->candidates($old->publishedGeneration)));
         self::assertSame([[1, 2]], iterator_to_array($input->traceCandidates($old->publishedGeneration)));
 
-        $pass = AnalyticsVisitPublisher::start($writer, self::AS_OF);
+        $pass = self::startCovered($writer, self::AS_OF);
         do {
             self::assertSame(AnalyticsVisitStep::More, $pass->step());
         } while ($versions->stagedSessions($pass->buildGeneration, 0) !== [1, 2]);
@@ -1002,7 +1002,7 @@ final class AnalyticsVisitOwnershipIntegrationTest extends AnalyticsVisitWriterI
         self::assertArrayNotHasKey($marker->id, $versions);
         self::assertArrayNotHasKey($oldIds[1], $versions);
         self::assertArrayNotHasKey($oldIds[2], $versions);
-        self::complete(AnalyticsVisitPublisher::start($writer, self::AS_OF), false);
+        self::complete(self::startCovered($writer, self::AS_OF), false);
         self::assertSame($readyMarker->id, $versions->publishedMarker(Hilos::$db->analyticsVisitHeads[1])?->id);
         self::assertTracePairs($accepted->snapshots[1], $olderActors);
         self::assertTracePairs($accepted->snapshots[2], $emptyActors);
@@ -1028,7 +1028,7 @@ final class AnalyticsVisitOwnershipIntegrationTest extends AnalyticsVisitWriterI
     {
         $writer = self::writer();
         self::loadLegacyDisputes();
-        self::complete(AnalyticsVisitPublisher::start($writer, self::AS_OF));
+        self::complete(self::startCovered($writer, self::AS_OF));
         $versions = Hilos::$db->analyticsVisitSnapshots;
         $publication = new AnalyticsVisitPublicationReader();
         $reader = new AnalyticsSectionReader();
@@ -1067,7 +1067,7 @@ final class AnalyticsVisitOwnershipIntegrationTest extends AnalyticsVisitWriterI
         self::assertSame($head->throughInputId, AnalyticsVisitInput::capture($head->throughInputId)->cutoffId);
 
         for ($retry = 0; $retry < 2; ++$retry) {
-            $pass = AnalyticsVisitPublisher::start($writer, self::AS_OF);
+            $pass = self::startCovered($writer, self::AS_OF);
             try {
                 do {
                     $step = $pass->step();

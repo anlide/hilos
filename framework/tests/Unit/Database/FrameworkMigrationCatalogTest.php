@@ -262,14 +262,15 @@ final class FrameworkMigrationCatalogTest extends TestCase
     }
 
     /** The same aggregate covers raw facts and every visit Entity. */
-    public function testAnalyticsRequirementKeepsAll42TablesInOneAggregate(): void
+    public function testAnalyticsRequirementKeepsAll43TablesInOneAggregate(): void
     {
         $sources = FrameworkTablesWithoutEntity::analyticsTables();
-        $this->assertCount(34, $sources);
-        $this->assertCount(38, FrameworkTablesWithoutEntity::tables());
+        $this->assertCount(35, $sources);
+        $this->assertCount(39, FrameworkTablesWithoutEntity::tables());
         $this->assertContains('hilos_analytics_visit_input', $sources);
+        $this->assertContains('hilos_analytics_journal_progress', $sources);
         $tables = AnalyticsTables::tables();
-        $this->assertCount(42, $tables);
+        $this->assertCount(43, $tables);
         $this->assertSame([
             ...$sources,
             'hilos_analytics_visit_head',

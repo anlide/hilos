@@ -23,6 +23,11 @@ use Throwable;
 /**
  * One pass of the admitted writer. The cursor dies with the instance. Only the head and the
  * committed versions determine what a replacement can use.
+ *
+ * A pass publishes three boundaries taken from one snapshot: the last visit input, the last loss and
+ * the moment the journals of every required node are proven through. While a usable publication
+ * stands, the moment never goes back: a pass without a later proof republishes the published one,
+ * which stays true because the new input boundary is not lower than the old.
  */
 final class AnalyticsVisitPublisher
 {
@@ -33,6 +38,19 @@ final class AnalyticsVisitPublisher
 
     private readonly AnalyticsVisitInput $input;
     private readonly ?AnalyticsVisitSnapshot $marker;
+
+    /** @var ?int One moment for every portion: the later proof of this pass, else the published moment, else null */
+    private readonly ?int $coveredThroughTs;
+
+    /** @var bool Whether the moment is a proof the publication does not carry yet */
+    private readonly bool $coverageAdvances;
+
+    /** @var bool Whether the moment differs from the one the head carries */
+    private readonly bool $coverageChanged;
+
+    /** @var bool Whether the moment or the loss boundary alone requires a publication */
+    private readonly bool $boundaryChanged;
+
     private bool $ended = false;
 
     /** @var ?Generator<int, AnalyticsVisitStep, void, AnalyticsVisitStep> Cursor for this instance alone */
@@ -43,30 +61,28 @@ final class AnalyticsVisitPublisher
      * @param int $attempt Definition attempt at the start
      * @param int $buildGeneration Unique generation of this pass
      * @param int $publishedGeneration Comparison generation, zero before publication
-     * @param ?int $coveredThroughTs Explicit proof for the new result
-     * @param bool $coverageChanged Whether the coverage itself requires a publication
      */
     private function __construct(
         private readonly AnalyticsVisitAuthority $owner,
         public readonly int $attempt,
         public readonly int $buildGeneration,
         public readonly int $publishedGeneration,
-        private readonly ?int $coveredThroughTs,
-        private readonly bool $coverageChanged,
     ) {
     }
 
     /**
      * Decide the basis from the current locked row. Capture input separately, without the input guard.
      *
+     * The moment of the pass is the proof of the captured snapshot when it is later than the published
+     * one. Otherwise a usable publication keeps its own moment, and without one there is only the proof.
+     *
      * @param AnalyticsVisitAuthority $owner Installed instance
-     * @param ?int $coveredThroughTs Inclusive time coverage across nodes, null without proof
      * @param int $ruleVersion Version of the definition implemented by this writer
      * @return self Fresh pass, including after a crash or a late transfer
      * @throws WriteNotAllowedException When the agent must stop writing
      * @throws Throwable When the pass cannot be started
      */
-    public static function start(AnalyticsVisitAuthority $owner, ?int $coveredThroughTs = null, int $ruleVersion = self::RULE_VERSION): self
+    public static function start(AnalyticsVisitAuthority $owner, int $ruleVersion = self::RULE_VERSION): self
     {
         $head = Database::transaction(DatabaseNames::PRIMARY, static function () use ($owner, $ruleVersion): AnalyticsVisitHead {
             $head = $owner->lockForNewAttempt();
@@ -74,15 +90,17 @@ final class AnalyticsVisitPublisher
             return $head;
         });
 
-        $pass = new self(
-            $owner, $head->attempt, $head->buildGeneration, $head->publishedGeneration ?? 0,
-            $coveredThroughTs, $head->coveredThroughTs !== $coveredThroughTs,
-        );
+        $pass = new self($owner, $head->attempt, $head->buildGeneration, $head->publishedGeneration ?? 0);
         try {
-            // A loss of coverage can reopen closed visits that have no provisional flag.
-            $regressed = $head->coveredThroughTs !== null && ($coveredThroughTs === null || $coveredThroughTs < $head->coveredThroughTs);
             $pass->marker = Hilos::$db->analyticsVisitSnapshots->publishedMarker($head);
-            $pass->input = AnalyticsVisitInput::capture($pass->marker?->observedInputId, full: $regressed);
+            $pass->input = AnalyticsVisitInput::capture($pass->marker?->observedInputId);
+            $proven = $pass->input->progress->coveredThroughTs;
+            // Without a usable marker there is nothing to inherit: only the proof of this snapshot counts.
+            $published = $pass->marker === null ? null : $head->coveredThroughTs;
+            $pass->coverageAdvances = $proven !== null && ($published === null || $proven > $published);
+            $pass->coveredThroughTs = $pass->coverageAdvances ? $proven : $published;
+            $pass->coverageChanged = $head->coveredThroughTs !== $pass->coveredThroughTs;
+            $pass->boundaryChanged = $pass->coverageChanged || $head->throughLossId !== $pass->input->throughLossId;
         } catch (Throwable $failure) {
             $pass->fail();
             throw $failure;
@@ -138,13 +156,14 @@ final class AnalyticsVisitPublisher
         }
 
         $staged = 0;
-        $livenessOnly = $this->marker !== null && !$this->coverageChanged && $this->input->cutoffId === $this->input->throughInputId;
+        // Without new input a recalculated history that did not change is not written again, whatever moved the boundary.
+        $sameInput = $this->marker !== null && $this->input->cutoffId === $this->input->throughInputId;
         foreach ($this->input->candidates($this->publishedGeneration, $this->coverageChanged) as $page) {
             if ($page === []) {
                 yield AnalyticsVisitStep::More;
             }
             foreach ($page as $candidate) {
-                $added = $this->process($candidate, $livenessOnly);
+                $added = $this->process($candidate, $sameInput);
                 if ($added === null) {
                     return AnalyticsVisitStep::Restart;
                 }
@@ -155,7 +174,7 @@ final class AnalyticsVisitPublisher
 
         foreach ($this->input->traceCandidates($this->marker === null ? 0 : $this->publishedGeneration) as $page) {
             foreach ($page as $candidate) {
-                $added = $this->process($candidate, $livenessOnly, prepareTraces: true);
+                $added = $this->process($candidate, $sameInput, prepareTraces: true);
                 if ($added === null) {
                     return AnalyticsVisitStep::Restart;
                 }
@@ -198,7 +217,7 @@ final class AnalyticsVisitPublisher
         if ($verified !== $staged) {
             throw new ValidationException('The staged visit generation is incomplete.');
         }
-        $publish = !$livenessOnly || $staged > 0 || $this->marker?->cubeSliceCount !== 0;
+        $publish = !$sameInput || $this->boundaryChanged || $staged > 0 || $this->marker?->cubeSliceCount !== 0;
         if ($publish) {
             foreach ($this->targetPages() as $page) {
                 foreach ($page as $version) {
@@ -260,16 +279,16 @@ final class AnalyticsVisitPublisher
     }
 
     /**
-     * With the same accepted input and coverage, a changed history can still require publication.
-     * The whole pass can also publish to complete legacy preparation.
+     * With the same accepted input, a changed history can still require publication, and so can a
+     * moved boundary alone. The whole pass can also publish to complete legacy preparation.
      *
      * @param int $candidate Any id on this source page
-     * @param bool $livenessOnly A prior marker exists and both the input cutoff and coverage are unchanged
+     * @param bool $sameInput A prior marker exists and the input cutoff is unchanged
      * @param bool $prepareTraces Keep the verified ordinary history and stage actors selected from current stored facts
      * @return ?int Newly staged version count, null on loss of the previous marker
      * @throws Throwable When selection, calculation or the group transaction fails
      */
-    private function process(int $candidate, bool $livenessOnly, bool $prepareTraces = false): ?int
+    private function process(int $candidate, bool $sameInput, bool $prepareTraces = false): ?int
     {
         $versions = Hilos::$db->analyticsVisitSnapshots;
         // A survivor proves the entire transaction committed. Avoid expanding a large move
@@ -280,7 +299,7 @@ final class AnalyticsVisitPublisher
         $result = (new AnalyticsVisitBuild())->calculate(
             $this->input, $candidate, $this->publishedGeneration, $this->coveredThroughTs, $this->buildGeneration, $prepareTraces,
         );
-        if ($result === null || (!$prepareTraces && $livenessOnly && $this->unchanged($result))) {
+        if ($result === null || (!$prepareTraces && $sameInput && $this->unchanged($result))) {
             return 0;
         }
         return $this->stage($result);
@@ -357,7 +376,7 @@ final class AnalyticsVisitPublisher
     }
 
     /**
-     * @param AnalyticsVisitBuildResult $result Recalculation with no new marks or coverage
+     * @param AnalyticsVisitBuildResult $result Recalculation with no new marks
      * @return bool Whether flags, participant sets, slices, holds and visits match the publication, ignoring observation ids
      * @throws HilosException When the stored versions cannot be compared
      */
@@ -451,8 +470,14 @@ final class AnalyticsVisitPublisher
     }
 
     /**
-     * @param bool $publish Whether this pass changes the result or its cutoff
-     * @return AnalyticsVisitStep Outcome after commit, or Restart if the links need another look
+     * The snapshot of the pass is older than the input guard, so under the guard the links and the
+     * proof are read as they are now. A moment the publication does not carry yet must still hold for
+     * every node required now; a node that was already unproven at the capture gave the pass no such
+     * moment and cannot restart it. The switch installs the three boundaries of the capture together,
+     * never anything committed after it.
+     *
+     * @param bool $publish Whether this pass changes the result or one of its boundaries
+     * @return AnalyticsVisitStep Outcome after commit, or Restart if the links or the required nodes need another look
      * @throws Throwable When the switch or its verification fails
      */
     private function finish(bool $publish): AnalyticsVisitStep
@@ -477,9 +502,12 @@ final class AnalyticsVisitPublisher
                     $head->actions->keepPublication();
                     return AnalyticsVisitStep::Finished;
                 }
+                if ($this->coverageAdvances && !$this->input->isStillCovered($this->coveredThroughTs)) {
+                    return AnalyticsVisitStep::Restart;
+                }
                 $versions->actions->markWhole($this->buildGeneration, $this->input->cutoffId, prepared: true);
                 $old?->actions->setUntil($this->buildGeneration);
-                $head->actions->publish($this->input->cutoffId, $this->coveredThroughTs);
+                $head->actions->publish($this->input->cutoffId, $this->coveredThroughTs, $this->input->throughLossId);
                 return AnalyticsVisitStep::Published;
             });
         } catch (GoneAwayException | LostConnectionException $failure) {
@@ -492,7 +520,7 @@ final class AnalyticsVisitPublisher
 
     /**
      * @param bool $publish Whether the switch would have installed this generation
-     * @return bool Whether the same result and marker stand together after a lost commit reply
+     * @return bool Whether the same result, its three boundaries and the marker stand together after a lost commit reply
      * @throws Throwable When PRIMARY cannot establish the outcome
      */
     private function confirmed(bool $publish): bool
@@ -502,6 +530,7 @@ final class AnalyticsVisitPublisher
             return $head !== null && $head->attempt === $this->attempt && $head->buildGeneration === $this->buildGeneration
                 && $head->phase === self::READY && $head->publishedGeneration === ($publish ? $this->buildGeneration : $this->publishedGeneration)
                 && $head->throughInputId === $this->input->cutoffId && $head->coveredThroughTs === $this->coveredThroughTs
+                && $head->throughLossId === $this->input->throughLossId
                 && ($publish ? Hilos::$db->analyticsVisitSnapshots->publishedMarker($head)?->cubeSliceCount === 0 : $this->hasBasis($head));
         });
     }

@@ -65,6 +65,7 @@ final class RandomSourceRule implements CodeStyleRule
         'Core/Agent/Hilos/AbstractHilosSuperfanAgent.php',
         'Core/Analytics/AnalyticsCollector.php',
         'Core/Analytics/AnalyticsJournalDirectory.php',
+        'Core/Analytics/AnalyticsWriterAgent.php',
         'Core/CLI/Commands/AbstractClusterVoteCommand.php',
         'Core/CLI/Commands/ClusterNodesCommand.php',
         'Core/CLI/Commands/ClusterReloadCommand.php',

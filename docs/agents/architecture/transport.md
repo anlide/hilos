@@ -1695,9 +1695,11 @@ delivery outcome. Master sends and browser sends do not return this number.
   signals are logged at `DEBUG`.
 - Every demo runs on `confirmed` signals. No demo type is a stream whose next
   message replaces a lost one, so none is declared `unconfirmed`. The periodic
-  framework types that run in every demo — the node log-index report and the
-  two viewer leases (`NodeLogIndexSignalData`, `DaemonPictureWatchSignalData`,
-  `LogsIndexWatchSignalData`) — are `unconfirmed`.
+  framework types that run in every demo — the node log-index report, the
+  progress of a node's analytics journal and the two viewer leases
+  (`NodeLogIndexSignalData`, `AnalyticsJournalProgressSignalData`,
+  `DaemonPictureWatchSignalData`, `LogsIndexWatchSignalData`) — are
+  `unconfirmed`.
 
 An unconfirmed peer agent signal uses `unguaranteed` delivery while retaining
 the `Control` lane, `afterWrites` mark and `Agent` order group. Upload portions

@@ -72,7 +72,7 @@ final class AnalyticsVisitSlicesIntegrationTest extends AnalyticsVisitWriterInte
 
         $input = self::load('new guest activity', $guest);
         self::assertGreaterThan($initialInput, $input);
-        $pass = AnalyticsVisitPublisher::start($writer, $confirmed);
+        $pass = self::startCovered($writer, $confirmed);
         do {
             $step = $pass->step();
         } while ($step === AnalyticsVisitStep::More);
@@ -100,7 +100,7 @@ final class AnalyticsVisitSlicesIntegrationTest extends AnalyticsVisitWriterInte
         $this->rebuildAnalyticsSchema();
         self::load('opening', $opening);
         $freshInput = self::load('new guest activity', $guest);
-        self::complete(AnalyticsVisitPublisher::start(self::writer(), $confirmed));
+        self::complete(self::startCovered(self::writer(), $confirmed));
         $fresh = $reader->read()->snapshots[1]->id;
         foreach ([null, $previousStart] as $from) {
             self::assertSlicePage($reader->readSlices(1, 1, $cutoff, fromTs: $from), 1, $freshInput, $confirmed, [[$fresh, ...$unknown]]);
@@ -390,7 +390,7 @@ final class AnalyticsVisitSlicesIntegrationTest extends AnalyticsVisitWriterInte
     {
         $writer = self::writer();
         self::complete(AnalyticsVisitPublisher::start($writer));
-        self::complete(AnalyticsVisitPublisher::start($writer, 0));
+        self::complete(self::startCovered($writer, 0));
         Database::sql('INSERT INTO hilos_analytics_visit_snapshot
             (id, browser_session_id, from_generation, until_generation, observed_input_id,
              incomplete, undecided, needs_liveness, has_provisional, cube_slice_count)
@@ -796,8 +796,8 @@ final class AnalyticsVisitSlicesIntegrationTest extends AnalyticsVisitWriterInte
      */
     private static function assertSlicePage(AnalyticsVisitSlicePage $page, int $generation, int $input, ?int $coverage, array $expected): void
     {
-        self::assertSame([1, $generation, $input, $coverage, null], [
-            $page->attempt, $page->publishedGeneration, $page->throughInputId, $page->coveredThroughTs, $page->next,
+        self::assertSame([1, $generation, $input, $coverage, 0, null], [
+            $page->attempt, $page->publishedGeneration, $page->throughInputId, $page->coveredThroughTs, $page->throughLossId, $page->next,
         ]);
         self::assertSame($expected, self::rows($page));
     }
@@ -884,8 +884,9 @@ final class AnalyticsVisitSlicesIntegrationTest extends AnalyticsVisitWriterInte
      */
     private static function assertWithheld(AnalyticsVisitSlicePage $page, string $state = AnalyticsVisitPublication::UNAVAILABLE): void
     {
-        self::assertSame([$state, null, null, null, null, null, []], [
-            $page->state, $page->attempt, $page->publishedGeneration, $page->throughInputId, $page->coveredThroughTs, $page->next, $page->rows,
+        self::assertSame([$state, null, null, null, null, null, null, []], [
+            $page->state, $page->attempt, $page->publishedGeneration, $page->throughInputId, $page->coveredThroughTs, $page->throughLossId,
+            $page->next, $page->rows,
         ]);
     }
 }

@@ -35,6 +35,8 @@ class AnalyticsVisitHead extends Entity
     public const string published_attempt = 'published_attempt';
     public const string through_input_id = 'through_input_id';
     public const string covered_through_ts = 'covered_through_ts';
+    // Highest settled loss counted by the publication. Zero: no losses. Null: no agreed pass yet.
+    public const string through_loss_id = 'through_loss_id';
     public const string next_visit_no = 'next_visit_no';
     // Last restore accepted at writer handover.
     public const string restore_attempt_id = 'restore_attempt_id';
@@ -62,6 +64,7 @@ class AnalyticsVisitHead extends Entity
         self::published_attempt,
         self::through_input_id,
         self::covered_through_ts,
+        self::through_loss_id,
         self::next_visit_no,
         self::restore_attempt_id,
         self::restore_freeze_id,
@@ -85,6 +88,7 @@ class AnalyticsVisitHead extends Entity
         self::published_attempt => PhpType::INTEGER->value,
         self::through_input_id => PhpType::INTEGER->value,
         self::covered_through_ts => PhpType::INTEGER->value,
+        self::through_loss_id => PhpType::INTEGER->value,
         self::next_visit_no => PhpType::INTEGER->value,
         self::restore_attempt_id => PhpType::STRING->value,
         self::restore_freeze_id => PhpType::TEXT->value,
@@ -113,6 +117,7 @@ class AnalyticsVisitHead extends Entity
     public ?int $published_attempt = null;
     public ?int $through_input_id = null;
     public ?int $covered_through_ts = null;
+    public ?int $through_loss_id = null;
     public int $next_visit_no;
     public ?string $restore_attempt_id = null;
     public ?string $restore_freeze_id = null;

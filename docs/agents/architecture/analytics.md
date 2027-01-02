@@ -17,18 +17,21 @@ loads ready files from the nodes wherever the writer is placed. The writer
 commits the facts, losses, file receipt and [visit input marks](#visit-input-marks)
 [in one transaction](#loading).
 Receiving a batch alone leaves database delivery and coverage unconfirmed.
+A receipt confirms one file. How far a node's whole journal is loaded is a
+[separate proof](#proven-progress-of-a-journal).
 The [journal ceiling and write failures](#the-ceiling-and-the-account-of-losses),
 [freeze](#the-freeze) and [accepted crash losses](#settled--do-not-reopen) still apply.
 
 The admin section reads the source tables with raw SQL. The cluster writer
-uses raw SQL for the facts and their visit input marks. The same schema unit
-contains the ORM collections of the [calculated result](#visit-storage).
+uses raw SQL for the facts, their visit input marks and the proven progress
+of each node's journal. The same schema unit contains the ORM collections of
+the [calculated result](#visit-storage).
 The [visits agent](#visit-writer-handover) claims those collections separately.
 After admission it runs the [publisher](#publishing-a-generation) in its own
 worker. The [builder](#reading-visit-inputs) calculates one group at a time.
 The publisher stages groups and switches the whole generation.
 
-The four leaves below built the [current Phase 1 collection chain](#the-chain). See
+The leaves below built the [current Phase 1 collection chain](#the-chain). See
 [Collection and Storage](#collection-and-storage) for what reaches the tables
 and [The Admin Section](#the-admin-section) for what the reader sees. Wherever
 this document describes planned behavior, [mark each sentence](../rule-authoring.md#a-rule-written-ahead-of-its-code)
@@ -40,6 +43,7 @@ with the leaf responsible for it.
 | HIL-1155 | the writer collects the files of every node |
 | HIL-1156 | the master sends its connections, pages, actions and requests through its node's journal |
 | HIL-1157 | a ceiling on each node's journal and an account of what was lost |
+| HIL-2845 | each node proves how far its journal is loaded, and the writer keeps the proof |
 
 ## The Chain
 
@@ -48,9 +52,11 @@ every process, including master ── Hilos::$ac ──► AnalyticsJournalOutb
     ──(analytics_journal_append: lines, events, losses)──►
     AnalyticsJournalAgent (one per node) ── AnalyticsJournalDirectory: open file → ready file
         │                                └── losses.json: open loss episodes
-        ◄──(analytics_journal_read / _portion with passedOver / _loaded / _ready)──►
+        ◄──(analytics_journal_read and _loaded, both with watchKey)──
+        ──(analytics_journal_portion with passedOver / _ready / _progress)──►
         AnalyticsWriterAgent (one per cluster) ── AnalyticsJournalLoader
             ── AnalyticsStore ──► hilos_analytics_* tables, including hilos_analytics_loss
+                                  and hilos_analytics_journal_progress
             ──(analytics_visits_changed after file confirmation)──►
             AnalyticsVisitsAgent (one per cluster) ── AnalyticsVisitPublisher
 ```
@@ -77,10 +83,14 @@ every process, including master ── Hilos::$ac ──► AnalyticsJournalOutb
   to the open file at once, syncs the file to disk once a second when it was
   written to and at rotation, and rotates it at 1 MiB or 10 seconds after it
   opened. It answers the writer's reads with portions of whole lines of a ready
-  file and deletes a file the writer confirmed. A rotation, whether caused by size
-  or age, tells the writer that a ready file exists. So does a start that finds
-  ready files from a previous life. It sends nothing on stop. It measures the
-  bytes of its open and ready files against a cluster setting, keeps losses by
+  file and deletes a file the writer confirmed under the key of its last read.
+  A rotation, whether caused by size or age, tells the writer that a ready file
+  exists. So does a start that finds ready files from a previous life. The same
+  notice calls a writer the node [needs and does not hear](#across-nodes), even
+  with no ready file. At most once in 10 seconds the agent cuts its journal at
+  its own time and [reports that moment](#proven-progress-of-a-journal) when
+  everything accepted by then is loaded. It sends nothing on stop. It measures
+  the bytes of its open and ready files against a cluster setting, keeps losses by
   reason in episodes, and writes closed episodes even at the ceiling. Each
   rotation ends with a `journal_end` event count. The test-only
   `test:analytics:rotate` brings the rotation by age to now: the journal agent of
@@ -96,8 +106,10 @@ every process, including master ── Hilos::$ac ──► AnalyticsJournalOutb
   it to the same node. An offline node or one silent for ten seconds keeps its
   files on disk while the writer moves on. A database failure pauses only that
   node for five seconds, doubling up to a minute, then retries its same file
-  before any later file of that node. Quiet nodes cost no polling frames. The
-  writer carries counts of omitted long lines across the portions of one file.
+  before any later file of that node. The writer does not poll a quiet node: the
+  node itself reports its progress every 10 seconds, and the writer stores the
+  report without a frame in answer. The writer carries counts of omitted long
+  lines across the portions of one file.
 - **The visits agent** (`AnalyticsVisitsAgent`) runs once per cluster in a
   separate monopolistic worker placed by policy. It reads committed changes
   and revisits [connection evidence](#browser-visits) even without a new file.
@@ -452,10 +464,17 @@ Keep stored IP addresses off the analytics screen
   `hilos_analytics_setting_change` and `hilos_analytics_ws_run_end` hold nothing
   personal and are kept as they are. So are the node, the launch key and the
   moments of a connection: a restored connection still finds the end of its launch.
+  Restore empties `hilos_analytics_journal_progress`, although it names no
+  person: the copy has lost input its moments were proven for. Every node is
+  unknown until it [proves its journal](#proven-progress-of-a-journal) anew, and
+  the shared moment is null until all of them have.
   Restore empties the visit input table, including its guard, and removes all
-  snapshots, records, events, anchors, holds, user traces and slices. The first
-  new [input mark](#visit-input-marks) or the next publication check restores
-  the guard. Restore keeps the visit head, including the next visit number.
+  snapshots, records, events, anchors, holds, user traces and slices. Whatever
+  takes the guard first puts it back: usually the first step of the new writer,
+  which stores the [keys of its exchanges](#proven-progress-of-a-journal) under
+  it, otherwise a counted loss, a new [input mark](#visit-input-marks) or the
+  next publication check.
+  Restore keeps the visit head, including the next visit number.
   After `PURGE` a previously ready head has no marker. Both ordinary visits
   and [interval reads](#visit-storage) return `unavailable`, including a
   continuation from before the purge. This supplies no evidence of an empty
@@ -666,11 +685,13 @@ receipt before loading it again. A file already marked is only confirmed again: 
 lost confirmation or a writer that moved writes nothing twice. If two writers
 pass the receipt check, the unique key rejects the second insert. A database
 failure rolls back the file's changes, receipt and marks together. The same
-writer or its replacement can retry the file. `AnalyticsStore` writes the
-raw facts and stages one `AnalyticsVisitInputBatch` per file. Section SELECTs live in
-`AnalyticsSectionReader`, personal-export reads in `AnalyticsPersonExportReader`,
-connection evidence in `AnalyticsWsConnectionReader`, and visit input facts in
-`AnalyticsVisitFactReader`.
+writer or its replacement can retry the file. A receipt speaks for its one file
+and not for the files before it, whatever its `loaded_ts` and the number in the
+name. The [proven progress](#proven-progress-of-a-journal) of the node does that.
+`AnalyticsStore` writes the raw facts and stages one `AnalyticsVisitInputBatch`
+per file. Section SELECTs live in `AnalyticsSectionReader`, personal-export reads
+in `AnalyticsPersonExportReader`, connection evidence in
+`AnalyticsWsConnectionReader`, and visit input facts in `AnalyticsVisitFactReader`.
 
 - A session description is an upsert on its key — a repeat costs nothing; a stop
   stamps `stopped_ts` once.
@@ -842,7 +863,9 @@ On the first resolved change, `AnalyticsVisitInputBatch::lockGuard()` inserts
 or locks the row with id 1 on the primary connection. The transaction holds
 that lock before any mark gets an id and through commit or rollback. A second
 writer cannot publish a higher id while a lower one is uncommitted. Ids can
-have gaps. The guard itself carries no receipt and counts as no work.
+have gaps. The guard itself carries no receipt and counts as no work. A
+counted loss takes the same guard before it gets its number, so losses commit
+in the order of their ids even from a file that leaves no mark.
 
 The batch writes up to 500 marks per insert. Commit and rollback both discard
 the batch. After commit, `AnalyticsJournalLoadOutcome::visitInputId` gives the
@@ -869,9 +892,15 @@ The second cause/answer record to arrive completes their link.
 
 The writer learns nodes and connectivity from the node-local `hilosClusterNodes`
 register, not from a file name or its own placement. On start it asks every online
-node. A changed online row or a `analytics_journal_ready` notice makes that node
-waiting again. A notice is not acknowledged or repeated; a writer restart, node
-return, later rotation or journal-agent restart supplies another opportunity.
+node. A changed online row or an `analytics_journal_ready` notice makes that node
+waiting again. The notice has no acknowledgement of its own. The journal agent
+sends it at a rotation and at a start that finds ready files. It also calls a
+writer it needs and does not hear, which is while it has no key to report under
+or a cut still waits for confirmations. The first such call leaves at the first
+step after a start that sent no notice, the next ones 15 seconds after the last
+read, accepted confirmation or notice. The pause is longer than the 10 seconds
+after which the writer gives up a read. With a key and no unfinished cut a quiet
+node sends no notice.
 If a node falls offline during a read, the incomplete file is discarded and
 read from zero after the node returns. A silent node gets one warning until it
 answers again. Late portions from another node, file or offset are ignored.
@@ -881,6 +910,124 @@ while its event stays; a record still too long without payload is dropped. A
 legacy long line is read to its end by the journal agent, then omitted with one
 warning for that portion. The limit keeps a portion safely inside the peer link's
 8 MiB outgoing buffer even when an older unbounded browser action carried the payload.
+
+### Proven progress of a journal
+
+A node proves one thing, within the limits at the end of this section:
+everything its journal had accepted by a moment of the node's own clock is in the
+database, or registered there as a loss. The writer keeps the latest such moment
+in `hilos_analytics_journal_progress`, one row per node. No other agent writes
+that table.
+
+| Column | What it says |
+|---|---|
+| `watch_key` | the current exchange between the writer and the node |
+| `covered_through_ts` | the proven moment, inclusive, on the node's clock |
+| `confirmed_ts` | when the writer took that proof, on the writer's clock |
+| `quiet` | whether the journal was empty at the proven moment, and at no other |
+| `gap_file` | the file that vanished without a receipt and holds the moment back |
+
+The moments and `quiet` are null until the first proof and are written together.
+
+**The key of an exchange.** A key is 16 random bytes in lowercase hex. It tells
+one exchange from another and protects nothing. A writer draws a fresh one at its
+start for every node of the register and of the table, and later for a node it
+meets for the first time and for one that comes back from offline. It stores them
+under the [visit input guard](#visit-input-marks). What a node had proven and the
+file it misses stay as they were.
+
+Reads carry the key as `watchKey`, and a confirmation repeats the key of the read
+its file came by. For the journal agent the key of the last read names the
+current exchange. A confirmation under another key deletes nothing. A report
+under another key moves nothing, and the writer asks that node again with the
+current one. While a key cannot be stored, the writer reads the node without it
+and the node reports nothing. The writer tries to store it again after 5 seconds,
+doubling up to a minute.
+
+**The cut.** The first step under a key can take a cut at once, and each next
+one comes no sooner than 10 seconds after the last. After the sync and rotation
+of that step the journal agent notes the moment of the step and the names of the
+files that hold something unconfirmed: the ready ones, and the open one under the
+name it will have once ready.
+
+- With no such file the journal is empty. The report leaves at once with
+  `quiet: true`.
+- Otherwise the cut waits until the agent has deleted each of those files on a
+  confirmation under the current key. The report then carries the moment of the
+  cut, not that of the last confirmation. Lines that reach the open file after
+  the cut travel with it, and files opened later are not waited for.
+- Before that report the agent lists the files again. If the ready ones hold
+  fewer bytes than it counted for them, or the listing fails, it logs that and
+  drops the cut without a report. The names alone do not prove the lines: when
+  the open file vanishes, the next write begins it anew under the same name, and
+  its confirmation says nothing of the lines the first one held.
+- There is one unfinished cut at a time, and a newer one does not replace it. So
+  steady input delays a report only by the files its cut named.
+- No cut is taken while a [loss episode](#the-ceiling-and-the-account-of-losses)
+  is open, or while a write, sync, rotation, read, deletion or saving of the loss
+  counts has failed and not worked since. A failed listing of the files is tried
+  again 10 seconds later. None of these passes for silence. A loss already
+  written into a file holds the moment no longer than the file does.
+- The key and the cut live in the agent's memory. Another key drops the cut. A
+  stop and a freeze drop both.
+
+The report is `analytics_journal_progress` with `nodeId`, `watchKey`, `throughTs`
+and `quiet`. It is an
+[unconfirmed signal](../signals/dto-convention.md#declaring-a-signal-types-delivery):
+a later report covers everything a lost one did. The writer moves the stored
+moment only forward, only under the key the database names, and only while
+`gap_file` is empty. It passes over a report of a node it has paused at a file,
+and any report while progress cannot be stored. It remembers none of them, for
+the next report replaces them.
+
+**The shared moment.** `AnalyticsJournalProgress::capture()` reads the register
+and the stored rows. Every node in either of them is required, reachable or not.
+The shared moment is the least of theirs, and null while one of them has proven
+nothing or the register names nobody. An unreachable node lets it go no further
+than its own moment until it returns and reports. A node that left the register
+keeps its row, and nothing removes that row in ordinary work. It limits the shared
+moment the same way for good, and leaves it null if it had proven nothing. What
+the visits make of this moment is under [Coverage and lag](#coverage-and-lag).
+
+**A file that vanished.** The writer learns of it only when a read is answered
+with `gone`. That read asked for the file by name: for the next portion of a file
+the writer is reading, for a file it is paused at or for one it already misses.
+Or it asked for the oldest ready file, and the file vanished between the listing
+and the read. If the receipt of the file stands, nothing is missing. But when a
+loaded file leaves the disk before the agent deletes it on its confirmation, the
+agent's count of bytes stays too high: a cut that waits for the file is not
+settled, and no new one is taken until the agent restarts.
+
+Without a receipt the writer stores the name in `gap_file`. Until the database
+has answered, the node is paused at that file and its later files wait. After
+that they are loaded as usual while the proven moment stands. The writer asks for
+the missing file again after 5 seconds, doubling up to a minute, and a new writer
+begins with it. A file that is on the disk again is loaded like any other. Only
+its receipt clears `gap_file`, and the next report moves the moment. A file lost
+for good therefore holds the moment of its node for good.
+
+What the proof does not say:
+
+- It speaks of what the journal accepted. An event still in the memory of its
+  source or on its way to the journal is outside it, even with a `ts` earlier
+  than the proven moment.
+- A ready file that vanished before a read of the writer reached it is noticed by
+  its node alone. A cut that waits for it is never settled. A new cut is not
+  taken, because the disk holds fewer bytes than the agent counted, and the agent
+  logs that once. Both end when the agent restarts and counts what the disk holds
+  then. From there the file holds nothing back and is registered nowhere.
+- The lines of an open file that vanished are missed by its node alone as well.
+  The cut that waits for the file is dropped at the confirmation of the one begun
+  anew, and new ones are not taken until the agent restarts.
+- `gap_file` holds one name. A second missing file of the node is known to the
+  memory of the writer alone and takes the place of the first once that one is
+  settled. A writer that starts anew does not know of it.
+- What a [crash took uncounted](#settled--do-not-reopen) leaves no trace here
+  either.
+- After a plain restore the moment goes on from the one in the archive. The next
+  report carries it past the time between the archive and the freeze, although
+  the facts loaded in that time went with the replaced database and no loss
+  counts them.
 
 ## The Ceiling And The Account Of Losses
 
@@ -956,13 +1103,20 @@ same archive. A lift clears the window data and keeps the coordinates.
 
 The journal agent, stopped by the freeze, throws the node's whole journal away and
 leaves one ready file with its `restore` count and closed loss episodes; the
-writer starts again with empty caches. The collector is in no roster and answers
-the freeze itself, in the master as in workers: while the node's row silences the
-unstopped writers it records nothing and counts its gathered batch and each
-refused event as `restore`. The master keeps its connection-to-page map and goes
-on laying the updates over it and numbering them, so a view recorded after the
-freeze has the whole parameters and a number past the lost ones. An agent stopped
-meanwhile has its stop handed over, with its own moment, once the freeze lets go
+writer starts again with empty caches. A step of the journal agent under the
+freeze drops its key and its [cut](#proven-progress-of-a-journal), and so does the
+stop. The next writer draws fresh keys for the database it finds, so neither a
+report from before the freeze nor one under a key the archive remembers moves
+anything there. A plain restore brings the proven moments of its archive, an
+[anonymized one](#privacy-personal-copies-and-restore) brings none.
+
+The collector is in no roster and answers the freeze itself, in the master as in
+workers: while the node's row silences the unstopped writers it records nothing
+and counts its gathered batch and each refused event as `restore`. The master
+keeps its connection-to-page map and goes on laying the updates over it and
+numbering them, so a view recorded after the freeze has the whole parameters and
+a number past the lost ones. An agent stopped meanwhile has its stop handed over,
+with its own moment, once the freeze lets go
 ([protected-mode.md](protected-mode.md)). `forgetReplacedDatabase()` counts the
 discarded batch as `restore`, drops active captures and forgets the master's
 connections and pages; browsers reconnect. Worker-session descriptions travel
@@ -979,7 +1133,10 @@ remaining pages and connections, then the end of its launch with the same moment
 and sends that batch in `dispatchSignals()` of the same pass. The next pass stops
 the journal agent with an ordinary `agent_stop` over its connection, behind
 everything sent to it before, and closes its open file as ready and reports itself
-stopped; only then its worker gets SIGTERM. The daemon marks this with
+stopped; only then its worker gets SIGTERM. That stop sends no report of progress.
+The files it leaves wait for the next start, and until the node reports again the
+[shared moment](#proven-progress-of-a-journal) goes no further than what it had
+proven. The daemon marks the order with
 `AnalyticsJournalAgentDaemon::stopsAfterOtherWorkers()`; the mechanism is
 `WorkerServer`'s ([worker-lifecycle.md](worker-lifecycle.md)). The master's
 shutdown ceiling does not change. The stop of the journal's own worker session is
@@ -1042,7 +1199,7 @@ snapshot.
 
 | Collection | Stored data |
 |---|---|
-| `analyticsVisitHeads` | The row with id 1 holds the owner's identity, last accepted restore, rule, attempt, generations, cutoff and next visit number. Schema installation leaves it absent. |
+| `analyticsVisitHeads` | The row with id 1 holds the owner's identity, last accepted restore, rule, attempt, generations, the accepted input, moment and losses, and the next visit number. Schema installation leaves it absent. |
 | `analyticsVisitSnapshots` | A browser session's version and flags, including a version with no visits. A null session id denotes a marker for the whole generation. |
 | `analyticsVisitRecords` | Visits by snapshot and visit number, with participant, time bounds, end kind and counts. |
 | `analyticsVisitEvents` | Source coordinates and position within a visit, preserving order at equal timestamps. |
@@ -1074,8 +1231,8 @@ attempt and generation, pending transfers, stored counts and ordered rows.
 The marker must have count zero. Each visible session must have one version
 with a declared count matching all its intervals, even outside the requested
 window. A ready page carries the verified attempt, generation, `throughInputId`
-and nullable `coveredThroughTs`. Only `ready` with no rows establishes an
-empty selection. It cannot by itself prove [period coverage](#coverage-and-lag).
+and nullable `coveredThroughTs` and `throughLossId`. Only `ready` with no rows
+establishes an empty selection. It cannot by itself prove [period coverage](#coverage-and-lag).
 A database or validation exception returns `failed`. A pending transfer or
 an unprepared version returns `unavailable`. With no usable marker the
 ordinary publication states apply.
@@ -1632,12 +1789,20 @@ with that cutoff and all flags clear. Without it, start from the beginning.
 An accepted input cutoff of `0` permits an incremental walk. The marker's
 `cube_slice_count = 0` records that the generation's intervals are prepared.
 A legacy marker with a null count can still serve ordinary visit reads.
-Capture the input cutoff outside the head lock. Supply time coverage
-explicitly, leaving it null without proof. Advancing coverage revisits
-provisional ends. Losing coverage requires a full walk because closed visits
-may become provisional. A full walk caused by reduced coverage still uses a
-valid marker of the same attempt as its basis for stored interval evidence.
-The new pass takes time coverage from its explicit argument.
+Capture the input outside the head lock, in one PRIMARY snapshot: the last
+visit input, the last loss, and the proof of every required node with the
+moment they share ([Coverage and lag](#coverage-and-lag)). Both numbers
+only order what was committed and say nothing about time. The analytics
+writer stores a node's proof after the files it covers were committed, so
+the snapshot shows the data before the boundary over it. No caller supplies
+time coverage: a proof later than the published moment advances it and
+revisits provisional ends. Otherwise a usable publication keeps its own
+moment. A node that joined without a proof, or a register not filled yet,
+blocks a new moment and does not move the published one back; it stays
+true because the new input cutoff is not lower than the old. Under a valid
+marker coverage therefore never regresses and causes no full walk. Without
+a usable marker there is nothing to inherit: the pass takes the proof of
+its snapshot alone, null when a required node has proven nothing.
 
 Call `step()` again on `More` or `Published`. Start another pass on
 `Restart`. Stop on `Finished`. The cursor lives in this writer alone.
@@ -1771,10 +1936,19 @@ Call `step()` again on `More` or `Published`. Start another pass on
    the [input guard](#visit-input-marks) and check for moves
    and merges beyond the cutoff with a current read. Either requires a
    fresh pass covering both sides. Other new input waits for the next pass.
+   With the same current read, a moment the publication does not carry yet
+   must still be proven by every node required now, one that joined after
+   the capture included; otherwise start a fresh pass over the actual
+   nodes. A node already unproven at the capture gave the pass no such
+   moment and does not restart it.
 5. Commit the new marker, closure of the previous marker, generation,
-   attempt, cutoff, coverage and phase `ready` together. At the same input cutoff
-   and coverage, a liveness check can publish a changed history. A prepared
-   publication stays unchanged when all recalculated histories are identical.
+   attempt, cutoff, coverage, loss boundary and phase `ready` together. The
+   three boundaries are those of the capture, never anything committed
+   after it. At the same input cutoff, a liveness check can publish a
+   changed history, and a moved coverage or loss boundary alone publishes a
+   new marker without writing again a recalculated history that did not
+   change. A prepared publication stays unchanged when all three boundaries
+   stand and all recalculated histories are identical.
    Legacy preparation can switch the whole generation without a change in
    liveness or new input. Compare version flags, visit numbers, record fields, events,
    both bounds of every connection anchor and the complete set of held
@@ -1790,7 +1964,7 @@ Call `step()` again on `More` or `Published`. Start another pass on
    replacement even when the ordinary visit and counts match.
    After a lost commit reply, check the ready head and marker together in
    a fresh PRIMARY snapshot. Require the expected attempt, build, published
-   generation, cutoff and coverage. A switch requires a valid marker with
+   generation, cutoff, coverage and loss boundary. A switch requires a valid marker with
    count zero on the new generation. An unchanged pass requires the same
    marker with its original count and input. A failed build can leave a prior
    whole publication on the same basis. Retire closed versions in bounded
@@ -1829,8 +2003,10 @@ remain. Retirement selects versions whose exclusive end is at or below
 the published generation.
 
 On the first eligible tick after [admission](#visit-writer-handover), the
-agent starts a pass with the default rule and reconnect window and null
-time coverage. Each eligible tick performs either the start or one step
+agent starts a pass with the default rule and reconnect window. Nothing
+signals it that the proof of the journals or the losses moved: the first
+pass and the pass after each pause read them with the input, so whatever
+moved meanwhile reaches the next pass together. Each eligible tick performs either the start or one step
 under its own [long operation](../agent-system/monopolistic-agent.md#timing-in-a-dedicated-worker).
 The original worker link and instance must still be current and the freeze
 must allow writes. A restart uses the same authority on the next tick.
@@ -1889,6 +2065,8 @@ still in storage.
   leave the last whole result `ready` on its own rule, gap, attempt and
   generation. Its accepted input id can be zero. A session's observed
   input id can be higher. Time coverage stays null without explicit proof.
+  `throughLossId` is the last registered loss the publication accounts for,
+  zero without any and null on a head from before the field existed.
 - Check [input marks](#visit-input-marks) in the same snapshot with a
   nonlocking read. A move or merge above the accepted cutoff makes the
   connected histories and the whole publication `unavailable` until
@@ -1926,6 +2104,44 @@ still in storage.
   An uncertain end alone leaves all-time membership known.
 - Hold witnesses stay in storage. They supply no reader rows, links,
   totals or personal export data.
+
+Two internal reads stand beside the rows. Each takes its own PRIMARY snapshot
+and applies the same marker check. The cube agent will call both
+(not in the code yet — HIL-2847).
+
+- `readProgress()` keeps two sides apart. One is the present: every required
+  node with its proof and counted losses, the moment the nodes share, each
+  node's lag behind the moment the caller names, and the last committed
+  visit input and loss. The other is one whole publication: its attempt,
+  generation, `throughInputId`, `coveredThroughTs` and `throughLossId`.
+- `hasUnaccountedInput` is true when a later input or loss is committed than
+  the publication took in, even while both moments agree. It is null without
+  a usable publication, or when only losses could tell and the publication
+  names none. A pending transfer withholds the boundaries of the publication
+  and counts as such input.
+- The register of nodes is runtime state, so only an agent that lists
+  `hilosClusterNodes` in its `READS_RT` can call `readProgress()`. The reader
+  of the admin section calls neither.
+- `readLosses()` takes an expected attempt and generation and returns the
+  losses of that publication, up to its `throughLossId`, whose interval
+  touches `[fromTs, asOfTs]`. A page holds 1 to 500 of them in id order.
+  Pass `nextAfterId` back as `afterId`. A null there means no more.
+- A known loss shows even while `coveredThroughTs` is null or a transfer is
+  pending. A ready page without losses says that none of the counted ones
+  touches the period. It does not say that the period is covered.
+- Both return `failed` on a database or validation exception, and the
+  ordinary publication states without a usable marker. `readLosses()` is
+  `unavailable` for another attempt or generation and for a publication
+  without `throughLossId`. None of these answers stands for a zero.
+
+For example, a guest acts at 23:59 and the fact reaches the journal at 00:05,
+after 00:04 was proven and published. Both sides of `readProgress()` say 00:04
+and the input number differs, so the input is unaccounted. The rows stay as
+published. The next pass publishes the action and the new input number at the
+same 00:04, and a loss registered meanwhile appears with them.
+`testLateFactAndLossShowAroundTheSwitchAtTheSameMoment` in
+[AnalyticsVisitPublicationIntegrationTest](../../../framework/tests/Integration/AnalyticsVisitPublicationIntegrationTest.php)
+walks this case.
 
 ### Reading a visit card
 
@@ -2415,23 +2631,30 @@ alone proves no continuous interval. The [accepted losses](#settled--do-not-reop
 still apply.
 
 A [ready page](#visit-storage) establishes which published states can be
-read. The visit agent currently starts publication with null time coverage.
+read. A pass of the visit agent publishes the moment its input snapshot
+proves for [every required node](#proven-progress-of-a-journal), and keeps the
+published moment while no later proof exists.
 The marker, `throughInputId` and the latest event time cannot establish
 that all sources have finished. A silent or unreachable node can still
-have undelivered facts.
+have undelivered facts. Adding `coveredThroughTs` and `throughLossId` does not
+make a period ready either: a fact can reach its journal after the moment
+was proven, and the [comparison](#reading-a-publication) shows it only once
+its file is loaded.
 
+- A newly published moment accounts for every node required at its switch,
+  including facts that waited in an open file.
 - Before confirming input through `R`, account for **every node required
-  for the period**, including facts still in transit to its journal or
-  waiting in an open file (not in the code yet — HIL-2845).
+  for the period**, including facts still in transit to its journal
+  (not in the code yet — HIL-2847).
 - Wait for all processing that can affect the period, including file
   loads, session and connection links, matching actor evidence to attempts
   and incorporating the results in the visit publication
-  (not in the code yet — HIL-2845).
+  (not in the code yet — HIL-2847).
 - Advance through quiet time only with positive confirmation from all
   required nodes, even if a timer has expired, the queue is empty or
-  one node has already delivered a newer file (not in the code yet — HIL-2845).
+  one node has already delivered a newer file.
 - Keep pending input and an unknown coverage boundary distinct from a
-  recorded loss (not in the code yet — HIL-2845).
+  recorded loss. A registered loss does not hold back the files after it.
 - Restrict the first build to continuous coverage confirmed for the
   selected visit publication (not in the code yet — HIL-2847).
 - Wait for pending input and mark gaps due to loss as incomplete, even
@@ -2632,7 +2855,7 @@ the stream shows `guest` from 23:59 and the point at `R` gives `guest`.
 Delivering the proof before the morning activity gives the same states.
 
 - Wait for the outstanding match and its publication before confirming
-  yesterday's input (not in the code yet — HIL-2845).
+  yesterday's input (not in the code yet — HIL-2847).
 - With all required input processed, close yesterday's last hour with
   one guest visit (not in the code yet — HIL-2848).
 - Close yesterday with one guest visit from that covered cube result

@@ -22,7 +22,6 @@ use Hilos\Core\Analytics\AnalyticsVisitCubeHour;
 use Hilos\Core\Analytics\AnalyticsVisitCubeTotal;
 use Hilos\Core\Analytics\AnalyticsVisitPublication;
 use Hilos\Core\Analytics\AnalyticsVisitPublicationReader;
-use Hilos\Core\Analytics\AnalyticsVisitPublisher;
 use Hilos\Core\Analytics\AnalyticsWindowOrder;
 use Hilos\Core\Calendar\CalendarPeriod;
 use Hilos\Core\Calendar\ProjectCalendar;
@@ -244,7 +243,7 @@ final class AnalyticsVisitCubeIntegrationTest extends AnalyticsVisitWriterIntegr
      */
     private static function publish(AnalyticsVisitAuthority $writer, int $coveredThroughTs): AnalyticsVisitPublication
     {
-        self::complete(AnalyticsVisitPublisher::start($writer, $coveredThroughTs));
+        self::complete(self::startCovered($writer, $coveredThroughTs));
         $published = new AnalyticsVisitPublicationReader()->read();
         self::assertSame([AnalyticsVisitPublication::READY, $coveredThroughTs], [$published->state, $published->coveredThroughTs]);
 

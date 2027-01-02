@@ -374,7 +374,7 @@ Yesterday ends at `R = 23:59:59.999Z`.
 - **23:59 attempt, 00:05 proof.** Matching the proof dates the guest
   evidence to the accepted attempt at 23:59. Wait for every required
   node, the match and its incorporation in published visits before
-  confirming input through `R` (not in the code yet — HIL-2845).
+  confirming input through `R` (not in the code yet — HIL-2847).
   Close the last hour with one guest (not in the code yet — HIL-2848).
   Count that visit once as a guest yesterday (not in the code yet — HIL-2850).
 - **23:59 opening, 00:01 first action.** The new action establishes a

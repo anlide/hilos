@@ -34,6 +34,9 @@ use Throwable;
  */
 final class AnalyticsVisitPublicationReader
 {
+    /** Largest portion of registered losses one call returns. */
+    public const int LOSS_PAGE_ROWS = 500;
+
     private const string CANNOT_READ_VISIT = 'Cannot read analytics visit';
 
     /**
@@ -131,7 +134,7 @@ final class AnalyticsVisitPublicationReader
 
                     return new AnalyticsVisitSlicePage(
                         AnalyticsVisitPublication::READY, $head->attempt, $marker->fromGeneration,
-                        $marker->observedInputId, $head->coveredThroughTs, $next, ...$rows,
+                        $marker->observedInputId, $head->coveredThroughTs, $head->throughLossId, $next, ...$rows,
                     );
                 },
                 static fn (?AnalyticsVisitHead $head): AnalyticsVisitSlicePage =>
@@ -139,6 +142,85 @@ final class AnalyticsVisitPublicationReader
             );
         } catch (DatabaseException | ValidationException) {
             return new AnalyticsVisitSlicePage(AnalyticsVisitPublication::FAILED);
+        }
+    }
+
+    /**
+     * SCAFFOLD: HIL-2847 will compare the two sides before it reads the states of a publication.
+     * Reads the proof and the input as they are now beside what one whole publication accounts for.
+     * The agent that calls it declares `hilosClusterNodes` in its READS_RT.
+     *
+     * @param int $atMs Moment to measure the lag of every node from, in milliseconds
+     * @return AnalyticsVisitProgress Both sides from one snapshot, or a failed read without either
+     * @throws Throwable When a failure outside database access or publication validation escapes the snapshot
+     */
+    public function readProgress(int $atMs): AnalyticsVisitProgress
+    {
+        try {
+            return $this->inSnapshot(
+                static fn (AnalyticsVisitHead $head, AnalyticsVisitSnapshot $marker): AnalyticsVisitProgress =>
+                    self::compareProgress($head, $marker, $atMs),
+                static fn (?AnalyticsVisitHead $head): AnalyticsVisitProgress => self::compareProgress($head, null, $atMs),
+            );
+        } catch (DatabaseException | ValidationException) {
+            return new AnalyticsVisitProgress(AnalyticsVisitPublication::FAILED);
+        }
+    }
+
+    /**
+     * SCAFFOLD: HIL-2847 will mark the periods these losses touch as incomplete.
+     * Start again from zero after a change of publication or bounds. A transfer still to be taken in hides no loss.
+     *
+     * @param int $attempt Expected calculation attempt
+     * @param int $publishedGeneration Expected published generation
+     * @param int $fromTs Inclusive left edge in Unix milliseconds
+     * @param int $asOfTs Inclusive right edge in Unix milliseconds
+     * @param int $limit Page size from one through {@see self::LOSS_PAGE_ROWS}
+     * @param int $afterId Continuation returned for this selection, zero to start
+     * @return AnalyticsVisitLossPage Ready portion, waiting for first publication, unavailable selection or failed read
+     * @throws Throwable When a failure outside database access or publication validation escapes the snapshot
+     */
+    public function readLosses(
+        int $attempt, int $publishedGeneration, int $fromTs, int $asOfTs, int $limit = self::LOSS_PAGE_ROWS, int $afterId = 0,
+    ): AnalyticsVisitLossPage {
+        if ($limit < 1 || $limit > self::LOSS_PAGE_ROWS || $fromTs > $asOfTs || $afterId < 0) {
+            return new AnalyticsVisitLossPage(AnalyticsVisitPublication::UNAVAILABLE);
+        }
+
+        try {
+            return $this->inSnapshot(
+                static function (AnalyticsVisitHead $head, AnalyticsVisitSnapshot $marker) use (
+                    $attempt, $publishedGeneration, $fromTs, $asOfTs, $limit, $afterId,
+                ): AnalyticsVisitLossPage {
+                    if ($head->attempt !== $attempt || $marker->fromGeneration !== $publishedGeneration || $head->throughLossId === null) {
+                        return new AnalyticsVisitLossPage(AnalyticsVisitPublication::UNAVAILABLE);
+                    }
+
+                    // The loss table is a raw source: no collection is mounted over it. One row more tells whether to go on.
+                    $rows = Database::sql(
+                        'SELECT `id`, `node_id`, `reason`, `event_count`, `from_ts`, `to_ts` FROM `hilos_analytics_loss`
+                         WHERE `id` > ? AND `id` <= ? AND `from_ts` <= ? AND `to_ts` >= ? ORDER BY `id` LIMIT ' . ($limit + 1),
+                        [$afterId, $head->throughLossId, $asOfTs, $fromTs],
+                        index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+                    )->rows();
+                    $losses = [];
+                    foreach (array_slice($rows, 0, $limit) as $row) {
+                        $losses[] = new AnalyticsVisitLoss(
+                            (int)$row['id'], $row['node_id'], $row['reason'], (int)$row['event_count'], (int)$row['from_ts'], (int)$row['to_ts'],
+                        );
+                    }
+
+                    return new AnalyticsVisitLossPage(
+                        AnalyticsVisitPublication::READY, $head->attempt, $marker->fromGeneration,
+                        $marker->observedInputId, $head->coveredThroughTs, $head->throughLossId,
+                        count($rows) > $limit ? $losses[$limit - 1]->id : null, ...$losses,
+                    );
+                },
+                static fn (?AnalyticsVisitHead $head): AnalyticsVisitLossPage =>
+                    new AnalyticsVisitLossPage(AnalyticsVisitPublication::withheld($head)->state),
+            );
+        } catch (DatabaseException | ValidationException) {
+            return new AnalyticsVisitLossPage(AnalyticsVisitPublication::FAILED);
         }
     }
 
@@ -511,6 +593,47 @@ final class AnalyticsVisitPublicationReader
             },
             static fn (?AnalyticsVisitHead $head): AnalyticsPersonVisitHistory =>
                 new AnalyticsPersonVisitHistory(AnalyticsVisitPublication::withheld($head)),
+        );
+    }
+
+    /**
+     * A transfer beyond the publication withholds its boundaries as it withholds its rows, and is still input it has not taken in.
+     *
+     * @param ?AnalyticsVisitHead $head Current head, absent before installation
+     * @param ?AnalyticsVisitSnapshot $marker Accepted marker in the same snapshot, null without a usable publication
+     * @param int $atMs Moment to measure the lag of every node from, in milliseconds
+     * @return AnalyticsVisitProgress Current proof and input beside the boundaries of the publication
+     * @throws HilosException When the proof, the input or the losses cannot be read, or this process does not read the node register
+     */
+    private static function compareProgress(?AnalyticsVisitHead $head, ?AnalyticsVisitSnapshot $marker, int $atMs): AnalyticsVisitProgress
+    {
+        $journals = AnalyticsJournalProgress::capture(withLosses: true);
+        $nodeLagMs = [];
+        foreach ($journals->nodes as $node) {
+            $nodeLagMs[$node->nodeId] = $node->lagMs($atMs);
+        }
+        $latestInputId = AnalyticsVisitInput::latestId();
+        $latestLossId = AnalyticsVisitInput::latestLossId();
+        if ($marker === null) {
+            return new AnalyticsVisitProgress(
+                AnalyticsVisitPublication::withheld($head)->state, $journals, $nodeLagMs, $latestInputId, $latestLossId,
+            );
+        }
+
+        $hasUnaccountedInput = match (true) {
+            $latestInputId > $marker->observedInputId => true,
+            $head->throughLossId === null => null,
+            default => $latestLossId > $head->throughLossId,
+        };
+        if (AnalyticsVisitInput::hasPendingTransfer($marker->observedInputId, null)) {
+            return new AnalyticsVisitProgress(
+                AnalyticsVisitPublication::UNAVAILABLE, $journals, $nodeLagMs, $latestInputId, $latestLossId, $hasUnaccountedInput,
+            );
+        }
+
+        return new AnalyticsVisitProgress(
+            AnalyticsVisitPublication::READY, $journals, $nodeLagMs, $latestInputId, $latestLossId, $hasUnaccountedInput,
+            $head->attempt, $marker->fromGeneration, $marker->observedInputId, $head->coveredThroughTs, $head->throughLossId,
         );
     }
 

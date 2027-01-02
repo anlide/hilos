@@ -477,6 +477,16 @@ CREATE TABLE `hilos_analytics_visit_input` (
     KEY `idx_ha_visit_input_file` (`file_id`, `id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
+CREATE TABLE `hilos_analytics_journal_progress` (
+    `node_id` VARCHAR(64) NOT NULL,
+    `watch_key` CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    `covered_through_ts` BIGINT NULL DEFAULT NULL,
+    `confirmed_ts` BIGINT NULL DEFAULT NULL,
+    `quiet` TINYINT(1) NULL DEFAULT NULL,
+    `gap_file` VARCHAR(100) NULL DEFAULT NULL,
+    PRIMARY KEY (`node_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
 CREATE TABLE `hilos_analytics_visit_head` (
     `id` BIGINT UNSIGNED NOT NULL,
     `leader_node_id` VARCHAR(64) DEFAULT NULL,
@@ -495,6 +505,7 @@ CREATE TABLE `hilos_analytics_visit_head` (
     `published_attempt` BIGINT UNSIGNED DEFAULT NULL,
     `through_input_id` BIGINT UNSIGNED DEFAULT NULL,
     `covered_through_ts` BIGINT DEFAULT NULL,
+    `through_loss_id` BIGINT UNSIGNED NULL DEFAULT NULL,
     `next_visit_no` BIGINT UNSIGNED NOT NULL,
     `restore_attempt_id` CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NULL DEFAULT NULL,
     `restore_freeze_id` TEXT NULL,

@@ -11,14 +11,16 @@ use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\SignalDataInterface;
 
 /**
- * {@see AnalyticsJournalAgent} → {@see AnalyticsWriterAgent}: this node has a ready file (HIL-1155).
+ * {@see AnalyticsJournalAgent} → {@see AnalyticsWriterAgent}: come and read this node (HIL-1155).
+ *
+ * The node has a ready file, or waits for a key to report its progress under (HIL-2845).
  */
 final class AnalyticsJournalReadySignalData extends BaseDTO implements SignalDataInterface
 {
     public const string nodeId = 'nodeId';
 
     /**
-     * @param string $nodeId Node whose journal has a ready file
+     * @param string $nodeId Node whose journal is to be read
      */
     public function __construct(public readonly string $nodeId)
     {

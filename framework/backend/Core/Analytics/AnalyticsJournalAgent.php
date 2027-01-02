@@ -18,6 +18,7 @@ use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalAppendSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalLoadedSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalPortionSignalData;
+use Hilos\Core\Analytics\DTO\AnalyticsJournalProgressSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadSignalData;
 use Hilos\Core\Analytics\DTO\AnalyticsJournalReadySignalData;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -48,6 +49,16 @@ use Hilos\Socket\Command\DTO\CommandRequestDTO;
  * the file. Each rotation and a start that finds ready files also tells the writer that this node
  * has work; the writer's own register scan covers a notice lost during its move or restart.
  *
+ * The node itself proves how far its journal is loaded (HIL-2845). Every ten seconds it cuts the
+ * journal at its own time and names the files that hold what it had accepted by then
+ * ({@see AnalyticsJournalCheckpoint}). An empty journal is reported at once, a queue once every
+ * named file is confirmed and deleted ({@see HilosSignalConstants::ANALYTICS_JOURNAL_PROGRESS}).
+ * Neither is reported while the ready files hold fewer bytes than the journal counted for them.
+ * Nothing is cut while an operation that touches the journal fails or a loss is still open. The
+ * report carries the key of the writer's last read; without a key there is no report, and the
+ * journal asks for a read. Another key, a freeze and a stop drop the cut, and a confirmation under
+ * another key deletes nothing.
+ *
  * What came in is guaranteed to reach the database now or later - with the losses the owner
  * accepted and docs/agents/architecture/analytics.md lists: a machine crash costs up to a second,
  * a crash of this process costs the frames already in its socket, and a freeze costs the journal.
@@ -72,8 +83,8 @@ final class AnalyticsJournalAgent extends AbstractAgent
 
     /**
      * A batch always goes to the sender's own node; the read and the confirmation name the node in
-     * the payload, so a writer elsewhere reaches this one. This agent sends ready notices to the
-     * one cluster writer; it does not take them (HIL-1155).
+     * the payload, so a writer elsewhere reaches this one. This agent sends ready notices and its
+     * progress to the one cluster writer; it takes neither (HIL-1155, HIL-2845).
      */
     public const array AGENT_SIGNALS = [
         HilosSignalConstants::ANALYTICS_JOURNAL_APPEND => AnalyticsJournalAppendSignalData::class,
@@ -105,9 +116,25 @@ final class AnalyticsJournalAgent extends AbstractAgent
     private const string OPERATION_CEILING = 'read its ceiling';
     private const string OPERATION_STATE = 'keep its count of losses';
     private const string OPERATION_RUN_END = 'record the end of an earlier master launch';
+    private const string OPERATION_CHECKPOINT = 'list the files of a checkpoint';
+
+    /**
+     * Failures that leave it unknown what the journal accepted or still holds. The ceiling is a
+     * setting, and the marker of an earlier launch is not in the journal yet: neither is among them.
+     */
+    private const array CHECKPOINT_BLOCKERS = [
+        self::OPERATION_WRITE => true,
+        self::OPERATION_SYNC => true,
+        self::OPERATION_READ => true,
+        self::OPERATION_DELETE => true,
+        self::OPERATION_STATE => true,
+    ];
 
     private const int CEILING_CHECK_INTERVAL_MS = 5000;
     private const int LOSS_STATE_INTERVAL_MS = 1000;
+
+    /** Longer than {@see AnalyticsWriterAgent::READ_TIMEOUT_MS}: the writer repeats a read it gave up on before it is called again. */
+    private const int WRITER_SILENCE_MS = 15000;
 
     /** @var ?AnalyticsJournalDirectory The journal, null until the start resolved its subdirectory */
     private ?AnalyticsJournalDirectory $journal = null;
@@ -135,6 +162,21 @@ final class AnalyticsJournalAgent extends AbstractAgent
 
     /** @var int When the count of losses was last saved, in milliseconds; 0 until the first save */
     private int $lossesSavedAtMs = 0;
+
+    /** @var ?string Key of the writer's last read, null when it carried none or there was no read yet */
+    private ?string $watchKey = null;
+
+    /** @var ?AnalyticsJournalCheckpoint Cut waiting for its receipts, null when none is */
+    private ?AnalyticsJournalCheckpoint $checkpoint = null;
+
+    /** @var ?int Step of the last cut, in milliseconds; null when the next step may cut at once */
+    private ?int $checkpointAtMs = null;
+
+    /** @var bool Whether the writer was heard or called since the last step */
+    private bool $exchanged = false;
+
+    /** @var ?int Step that last found the writer heard or called, in milliseconds; null before the first */
+    private ?int $exchangedAtMs = null;
 
     public function __construct()
     {
@@ -192,10 +234,10 @@ final class AnalyticsJournalAgent extends AbstractAgent
     }
 
     /**
-     * Runs one journal maintenance step with a supplied clock.
+     * Runs one step with a supplied clock: the maintenance of the journal, then its checkpoint.
      *
      * @param int $nowMs Moment of the step
-     * @throws InvalidArgumentException When a ready notice cannot be named
+     * @throws InvalidArgumentException When a ready notice or the progress cannot be named
      */
     public function step(int $nowMs): void
     {
@@ -237,10 +279,19 @@ final class AnalyticsJournalAgent extends AbstractAgent
         if ($this->losses->hasChanges() && $nowMs - $this->lossesSavedAtMs >= self::LOSS_STATE_INTERVAL_MS) {
             $this->saveLossState($nowMs);
         }
+
+        if ($this->isFrozen()) {
+            $this->forgetExchange();
+
+            return;
+        }
+
+        $this->cutWhenDue($nowMs);
+        $this->callSilentWriter($nowMs);
     }
 
     /**
-     * Closes open loss episodes and the file; under a freeze counts the discarded journal in a new ready file.
+     * Drops the checkpoint and closes open loss episodes and the file; under a freeze counts the discarded journal in a new ready file.
      *
      * The freeze comes before a restore, and the restored database would not know the journal
      * belongs to it: what was not loaded by then is counted as restore loss. This check belongs
@@ -250,13 +301,14 @@ final class AnalyticsJournalAgent extends AbstractAgent
      */
     public function onStop(): void
     {
+        $this->forgetExchange();
         if ($this->journal === null || !$this->ensureStarted(false)) {
             return;
         }
 
         try {
             $nowMs = self::nowMs();
-            if (Hilos::$rt?->hilosProtectedModeRuntime?->silencesUnstoppedWriters() === true) {
+            if ($this->isFrozen()) {
                 $discarded = $this->journal->discardAll();
                 $closed = $this->losses->closeAll();
                 if ($discarded->events > 0) {
@@ -296,7 +348,7 @@ final class AnalyticsJournalAgent extends AbstractAgent
      * @param string $name Routed agent-signal name
      * @throws AgentUnknownSignalException When the agent is reached by a signal it does not own
      * @throws InvalidAgentSignalPayloadException When the payload is not the class the signal declares
-     * @throws InvalidArgumentException When the answer to a read cannot be named
+     * @throws InvalidArgumentException When the answer to a read or the progress cannot be named
      */
     public function onSignalAgent(AgentSignalData $data, string $sender, string $name): void
     {
@@ -327,7 +379,7 @@ final class AnalyticsJournalAgent extends AbstractAgent
                     throw new InvalidAgentSignalPayloadException($name, AnalyticsJournalLoadedSignalData::class, $payload);
                 }
 
-                $this->deleteLoaded($payload->file);
+                $this->deleteLoaded($payload);
 
                 return;
 
@@ -407,6 +459,8 @@ final class AnalyticsJournalAgent extends AbstractAgent
      * Answers the writer with the portion it asked for, or with the oldest ready file's first portion.
      *
      * A failure to read is said and answered with nothing: the writer asks again after its timeout.
+     * The key of the read, or its absence, is the exchange from here on: another one drops the
+     * checkpoint, and the next step cuts the journal anew.
      *
      * @param AnalyticsJournalReadSignalData $request What the writer asked
      * @throws InvalidArgumentException When the answer cannot be named
@@ -415,6 +469,12 @@ final class AnalyticsJournalAgent extends AbstractAgent
     {
         if ($this->journal === null || !$this->ensureStarted()) {
             return;
+        }
+
+        $this->exchanged = true;
+        if ($request->watchKey !== $this->watchKey) {
+            $this->forgetExchange();
+            $this->watchKey = $request->watchKey;
         }
 
         try {
@@ -449,22 +509,139 @@ final class AnalyticsJournalAgent extends AbstractAgent
     }
 
     /**
-     * Deletes a ready file the writer has in the database; a second confirmation finds nothing to delete.
+     * Deletes a ready file the writer has in the database, and reports the checkpoint this settles.
      *
-     * @param string $file Name of the ready file
+     * A second confirmation finds nothing to delete. One of another exchange is no word of the
+     * current writer: the file stays and is read again. A confirmation without a key is taken
+     * while the reads carry none.
+     *
+     * A receipt proves a file as it was read, and a file that vanished while open is begun anew
+     * under its name by the next write. So the bytes of the journal must add up before the cut is
+     * reported: when they do not, or the files cannot be listed, the cut is dropped without a report.
+     *
+     * @param AnalyticsJournalLoadedSignalData $receipt Confirmation of one file
+     * @throws InvalidArgumentException When the progress cannot be named
      */
-    private function deleteLoaded(string $file): void
+    private function deleteLoaded(AnalyticsJournalLoadedSignalData $receipt): void
     {
-        if ($this->journal === null || !$this->ensureStarted()) {
+        if ($this->journal === null || !$this->ensureStarted() || $receipt->watchKey !== $this->watchKey) {
             return;
         }
 
+        $this->exchanged = true;
         try {
-            $this->journal->delete($file);
+            $deleted = $this->journal->delete($receipt->file);
             $this->clearFailure(self::OPERATION_DELETE);
         } catch (FsException $failure) {
             $this->reportFailure(self::OPERATION_DELETE, $failure);
+
+            return;
         }
+
+        if ($deleted === null || $this->checkpoint === null) {
+            return;
+        }
+
+        $this->checkpoint->strikeOff($deleted);
+        if (!$this->checkpoint->isSettled()) {
+            return;
+        }
+
+        $settled = $this->checkpoint;
+        $this->checkpoint = null;
+        try {
+            $this->journal->unconfirmedFiles();
+            $this->clearFailure(self::OPERATION_CHECKPOINT);
+        } catch (FsException $failure) {
+            $this->reportFailure(self::OPERATION_CHECKPOINT, $failure);
+
+            return;
+        }
+
+        $this->reportProgress($settled->watchKey, $settled->throughTs, false);
+    }
+
+    /**
+     * Cuts the journal at this step when the last cut is settled and old enough, and nothing is left unknown.
+     *
+     * An unfinished cut is never replaced, so one set of names is the most this holds. A failed
+     * listing is no empty journal: it is said and tried again a period later.
+     *
+     * @param int $nowMs Moment of the step, which becomes the moment of the cut
+     * @throws InvalidArgumentException When the progress cannot be named
+     */
+    private function cutWhenDue(int $nowMs): void
+    {
+        if (
+            $this->journal === null
+            || $this->watchKey === null
+            || $this->checkpoint !== null
+            || ($this->checkpointAtMs !== null && $nowMs - $this->checkpointAtMs < AnalyticsJournalDirectory::ROTATE_AGE_MS)
+            || !$this->losses->isEmpty()
+            || array_intersect_key($this->failingOperations, self::CHECKPOINT_BLOCKERS) !== []
+        ) {
+            return;
+        }
+
+        $this->checkpointAtMs = $nowMs;
+        try {
+            $files = $this->journal->unconfirmedFiles();
+            $this->clearFailure(self::OPERATION_CHECKPOINT);
+        } catch (FsException $failure) {
+            $this->reportFailure(self::OPERATION_CHECKPOINT, $failure);
+
+            return;
+        }
+
+        if ($files === []) {
+            $this->reportProgress($this->watchKey, $nowMs, true);
+
+            return;
+        }
+
+        $this->checkpoint = new AnalyticsJournalCheckpoint($this->watchKey, $nowMs, $files);
+    }
+
+    /**
+     * Calls the writer when this node needs it - for a key or for the receipts of a cut - and has not heard it for a while.
+     *
+     * A writer heard within the pause is left alone: a notice makes it ask for its current portion again.
+     *
+     * @param int $nowMs Moment of the step
+     * @throws InvalidArgumentException When the notice cannot be named
+     */
+    private function callSilentWriter(int $nowMs): void
+    {
+        if (
+            !$this->exchanged
+            && ($this->watchKey === null || $this->checkpoint !== null)
+            && ($this->exchangedAtMs === null || $nowMs - $this->exchangedAtMs >= self::WRITER_SILENCE_MS)
+        ) {
+            $this->announceReady();
+        }
+
+        if ($this->exchanged) {
+            $this->exchangedAtMs = $nowMs;
+            $this->exchanged = false;
+        }
+    }
+
+    /**
+     * Drops the key of the exchange and the cut taken under it; only the next read with a key starts reports again.
+     */
+    private function forgetExchange(): void
+    {
+        $this->watchKey = null;
+        $this->checkpoint = null;
+        $this->checkpointAtMs = null;
+    }
+
+    /**
+     * @return bool Whether a freeze holds the database, which may be replaced under it
+     */
+    private function isFrozen(): bool
+    {
+        return Hilos::$rt?->hilosProtectedModeRuntime?->silencesUnstoppedWriters() === true;
     }
 
     /**
@@ -571,7 +748,7 @@ final class AnalyticsJournalAgent extends AbstractAgent
      */
     private function recordEndedRuns(): int
     {
-        if ($this->journal === null || Hilos::$rt?->hilosProtectedModeRuntime?->silencesUnstoppedWriters() === true) {
+        if ($this->journal === null || $this->isFrozen()) {
             return 0;
         }
 
@@ -696,12 +873,29 @@ final class AnalyticsJournalAgent extends AbstractAgent
     }
 
     /**
-     * Tells the cluster writer that this node has at least one ready file.
+     * Tells the cluster writer that everything accepted by a moment of this node is in the database.
+     *
+     * @param string $watchKey Key of the exchange the cut was taken under
+     * @param int $throughTs Moment of the cut
+     * @param bool $quiet Whether the journal was empty at that moment
+     * @throws InvalidArgumentException When the report cannot be named
+     */
+    private function reportProgress(string $watchKey, int $throughTs, bool $quiet): void
+    {
+        $this->sendToAgent(
+            HilosSignalConstants::ANALYTICS_JOURNAL_PROGRESS,
+            new AnalyticsJournalProgressSignalData($this->nodeId, $watchKey, $throughTs, $quiet),
+        );
+    }
+
+    /**
+     * Calls the cluster writer to read this node.
      *
      * @throws InvalidArgumentException When the notice cannot be named
      */
     private function announceReady(): void
     {
+        $this->exchanged = true;
         $this->sendToAgent(
             HilosSignalConstants::ANALYTICS_JOURNAL_READY,
             new AnalyticsJournalReadySignalData($this->nodeId),

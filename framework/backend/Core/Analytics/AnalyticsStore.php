@@ -5,7 +5,10 @@ declare(strict_types=1);
 namespace Hilos\Core\Analytics;
 
 use Hilos\Database\Database;
+use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\Schema\FrameworkTablesWithoutEntity;
+use Hilos\HilosException;
 use Hilos\Utils\Logger;
 
 /**
@@ -14,6 +17,8 @@ use Hilos\Utils\Logger;
  * The raw tables and their visit inputs have no ORM entities. The writer uses `Database::sql()`
  * to deduplicate dictionary entries by SHA-1 hash via `INSERT IGNORE` and to write facts and
  * visit inputs in multi-row inserts. The calculated visits have their own ORM collections.
+ * The progress of each node's journal is written here as well, by the same writer alone and always
+ * on PRIMARY ({@see AnalyticsJournalProgress} reads it).
  *
  * The admin section's bounded SELECTs live in {@see AnalyticsSectionReader}; personal
  * export reads live in {@see AnalyticsPersonExportReader}; what is proven about a connection
@@ -47,6 +52,7 @@ final class AnalyticsStore
     private const string TABLE_AGENT_CRON_SIGNAL = 'hilos_analytics_agent_cron_signal';
     private const string TABLE_WORKER_SYSTEM_SIGNAL = 'hilos_analytics_worker_system_signal';
     private const string TABLE_API_AGENT_ACTION = 'hilos_analytics_api_agent_action';
+    private const string TABLE_JOURNAL_PROGRESS = FrameworkTablesWithoutEntity::JOURNAL_PROGRESS;
 
     private const string COLUMN_USER_ACTION_ID = 'user_action_id';
     private const string COLUMN_API_REQUEST_ID = 'api_request_id';
@@ -1230,19 +1236,139 @@ final class AnalyticsStore
     /**
      * Writes a counted loss in the transaction of the journal file that carried it.
      *
+     * The visit input guard is taken before the loss gets its number, so losses commit in the order
+     * of their ids, a file that carries nothing else included: a pass of the visits that counted the
+     * losses through one id never finds a lower one committed after it.
+     *
      * @param string $nodeId Node whose file carried the count
      * @param string $reason Loss reason or loader skip value
      * @param int $events Events lost
      * @param int $fromTs First loss moment in milliseconds
      * @param int $toTs Last loss moment in milliseconds
-     * @throws DatabaseException When the insert fails
+     * @throws DatabaseException When the guard or the insert fails
      */
     public function insertLoss(string $nodeId, string $reason, int $events, int $fromTs, int $toTs): void
     {
+        if ($this->visitInputs === null) {
+            AnalyticsVisitInputBatch::lockGuard();
+        } else {
+            $this->visitInputs->holdGuard();
+        }
         Database::sql(
             'INSERT INTO `hilos_analytics_loss` (`node_id`, `reason`, `event_count`, `from_ts`, `to_ts`)
              VALUES (?, ?, ?, ?, ?)',
             [$nodeId, $reason, $events, $fromTs, $toTs],
+        );
+    }
+
+    /**
+     * Opens a new exchange with every named node: a known node gets another key, a new one gets its row.
+     *
+     * All rows change together under the visit input guard, so a transaction that holds the guard
+     * sees a settled set of nodes. What a node has proven and the file it misses stay as they were.
+     *
+     * @param array<array-key, string> $watchKeys Fresh key by node id
+     * @throws HilosException When the guard, a row or the commit is refused; no key is changed then
+     */
+    public function openExchanges(array $watchKeys): void
+    {
+        Database::transactionStart(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        try {
+            AnalyticsVisitInputBatch::lockGuard();
+            foreach ($watchKeys as $nodeId => $watchKey) {
+                Database::sql(
+                    'INSERT INTO `' . self::TABLE_JOURNAL_PROGRESS . '` (`node_id`, `watch_key`) VALUES (?, ?)
+                     ON DUPLICATE KEY UPDATE `watch_key` = VALUES(`watch_key`)',
+                    [(string)$nodeId, $watchKey],
+                    index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+                );
+            }
+            Database::transactionCommit(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        } catch (HilosException $failure) {
+            Database::transactionRollbackSilent(DatabaseConnectionDefaults::PRIMARY_INDEX);
+            throw $failure;
+        }
+    }
+
+    /**
+     * Moves the proven moment of a node forward; whatever gives no right to that leaves the row as it is.
+     *
+     * The report must belong to the exchange the row names, the node must miss no file, and the
+     * moment must be later than the proven one. A repeat and a late report therefore change nothing.
+     *
+     * @param string $nodeId Node whose journal reported
+     * @param string $watchKey Key the report carries
+     * @param int $throughTs Inclusive moment on the node's clock, in milliseconds
+     * @param bool $quiet Whether the journal was empty at that moment
+     * @param int $confirmedTs Moment the report was taken, in milliseconds
+     * @throws DatabaseException When the update fails
+     */
+    public function confirmProgress(string $nodeId, string $watchKey, int $throughTs, bool $quiet, int $confirmedTs): void
+    {
+        Database::sql(
+            'UPDATE `' . self::TABLE_JOURNAL_PROGRESS . '` SET `covered_through_ts` = ?, `confirmed_ts` = ?, `quiet` = ?
+             WHERE `node_id` = ? AND `watch_key` = ? AND `gap_file` IS NULL
+               AND (`covered_through_ts` IS NULL OR `covered_through_ts` < ?)',
+            [$throughTs, $confirmedTs, $quiet ? 1 : 0, $nodeId, $watchKey, $throughTs],
+            index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+        );
+    }
+
+    /**
+     * @param string $nodeId Node of the exchange
+     * @param string $watchKey Key of the exchange
+     * @return bool Whether the database still names this exchange as the current one of the node
+     * @throws DatabaseException When the lookup fails
+     */
+    public function isCurrentExchange(string $nodeId, string $watchKey): bool
+    {
+        return Database::sql(
+            'SELECT `node_id` FROM `' . self::TABLE_JOURNAL_PROGRESS . '` WHERE `node_id` = ? AND `watch_key` = ?',
+            [$nodeId, $watchKey],
+            index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+        )->row() !== null;
+    }
+
+    /**
+     * Stops the proven moment of a node before a file that vanished without a receipt; the first such file stays.
+     *
+     * @param string $nodeId Node whose file vanished
+     * @param string $watchKey Key of the current exchange
+     * @param string $fileName Exact name of the file
+     * @return ?string File the moment stands before from now on, or null when the exchange is not the current one
+     * @throws DatabaseException When the update or the lookup fails
+     */
+    public function recordGap(string $nodeId, string $watchKey, string $fileName): ?string
+    {
+        Database::sql(
+            'UPDATE `' . self::TABLE_JOURNAL_PROGRESS . '` SET `gap_file` = ?
+             WHERE `node_id` = ? AND `watch_key` = ? AND `gap_file` IS NULL',
+            [$fileName, $nodeId, $watchKey],
+            index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+        );
+
+        return Database::sql(
+            'SELECT `gap_file` FROM `' . self::TABLE_JOURNAL_PROGRESS . '` WHERE `node_id` = ? AND `watch_key` = ?',
+            [$nodeId, $watchKey],
+            index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+        )->row()['gap_file'] ?? null;
+    }
+
+    /**
+     * Takes away the file a node missed once its receipt is proven; the proven moment itself does not move.
+     *
+     * @param string $nodeId Node whose file is accounted for
+     * @param string $watchKey Key of the current exchange
+     * @param string $fileName File with a receipt
+     * @param ?string $nextFileName Another file of the node that is still missing, or null when none is
+     * @throws DatabaseException When the update fails
+     */
+    public function settleGap(string $nodeId, string $watchKey, string $fileName, ?string $nextFileName): void
+    {
+        Database::sql(
+            'UPDATE `' . self::TABLE_JOURNAL_PROGRESS . '` SET `gap_file` = ? WHERE `node_id` = ? AND `watch_key` = ? AND `gap_file` = ?',
+            [$nextFileName, $nodeId, $watchKey, $fileName],
+            index: DatabaseConnectionDefaults::PRIMARY_INDEX,
         );
     }
 
