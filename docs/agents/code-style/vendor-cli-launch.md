@@ -7,7 +7,7 @@ Python helper, a shell script, a composer or npm script — and whenever the
 ## Core Rule
 
 No code in this repository starts the command-line client of an AI vendor:
-`claude`, `codex`, `agy`, `gemini`, `cursor-agent`, or the packages
+`claude`, `codex`, `agy`, `gemini`, `cursor-agent`, `grok`, or the packages
 `@anthropic-ai/claude-code`, `@openai/codex` and `@google/gemini-cli` through a
 runner such as `npx` or `bunx`. There is no exception, no baseline and no
 allow-list.

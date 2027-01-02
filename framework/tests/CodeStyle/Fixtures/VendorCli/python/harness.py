@@ -14,3 +14,4 @@ def review(task):
 
 
 STEP = {"command": "cursor-agent -p"}
+GROK_STEP = {"command": "grok -p"}

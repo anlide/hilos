@@ -18,7 +18,7 @@ namespace Hilos\Tests\CodeStyle\VendorCli;
 final class VendorCliNames
 {
     /** Executables of the vendors' agent CLIs. */
-    public const array COMMANDS = ['claude', 'codex', 'agy', 'gemini', 'cursor-agent'];
+    public const array COMMANDS = ['claude', 'codex', 'agy', 'gemini', 'cursor-agent', 'grok'];
 
     /** Packages a runner — npx, bunx, npm exec — starts the same CLIs from. */
     public const array PACKAGES = ['@anthropic-ai/claude-code', '@openai/codex', '@google/gemini-cli'];

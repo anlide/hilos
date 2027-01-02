@@ -25,6 +25,8 @@ final class VendorCliNamesTest extends TestCase
         yield 'a command past the first word' => ['docker run --rm image gemini -p hi', ['gemini']];
         yield 'a command after an option sign' => ['--bin=agy', ['agy']];
         yield 'a name with a dash of its own' => ['run cursor-agent --print', ['cursor-agent']];
+        yield 'grok as a bare command' => ['grok -p "review"', ['grok']];
+        yield 'grok by its path' => ['/bin/grok --print', ['grok']];
         yield 'a package, read once' => ['npx -y @openai/codex exec', ['@openai/codex']];
         yield 'a package with its version' => ['bunx @google/gemini-cli@latest', ['@google/gemini-cli']];
         yield 'two commands in a line' => ['claude && codex', ['claude', 'codex']];
@@ -35,6 +37,8 @@ final class VendorCliNamesTest extends TestCase
         yield 'a variable' => ['$claude ${codex}', []];
         yield 'a directory' => ['skills/claude/', []];
         yield 'an image tag' => ['image:claude', []];
+        yield 'grok product name' => ['Grok Build', []];
+        yield 'grok inside a longer word' => ['grok-helper --help', []];
     }
 
     /**
@@ -56,6 +60,8 @@ final class VendorCliNamesTest extends TestCase
         yield 'after npm exec' => ['npm exec -- codex', ['codex']];
         yield 'a package anywhere' => ['pnpm dlx @openai/codex exec', ['@openai/codex']];
         yield 'after a shell -c' => ['bash -lc "cursor-agent --print"', ['cursor-agent']];
+        yield 'grok as the first word' => ['grok -p "review"', ['grok']];
+        yield 'grok by path after a prefix' => ['timeout 60 /usr/local/bin/grok --print', ['grok']];
         yield 'in a command substitution' => ['result="$(claude --version)"', ['claude']];
         yield 'in backticks' => ['version=`gemini --version`', ['gemini']];
         yield 'as an assigned value' => ['BIN=/usr/local/bin/codex', ['codex']];
@@ -70,6 +76,8 @@ final class VendorCliNamesTest extends TestCase
         yield 'a lookup' => ['which codex', []];
         yield 'a variable expansion' => ['${codex} --help', []];
         yield 'a shell running a file' => ['bash claude.sh', []];
+        yield 'grok as an argument of echo' => ['echo "grok"', []];
+        yield 'grok-helper as the first word' => ['grok-helper --help', []];
     }
 
     /**
@@ -95,13 +103,18 @@ final class VendorCliNamesTest extends TestCase
     public function testHitOffsetsPointAtTheName(): void
     {
         $this->assertSame([12 => 'codex'], VendorCliNames::commandHits("cd /tmp &&\n codex"));
+        $this->assertSame([16 => 'grok'], VendorCliNames::commandHits('timeout 60 /bin/grok --print'));
         $this->assertSame([5 => 'claude'], VendorCliNames::wordHits('/bin/claude -p'));
+        $this->assertSame([5 => 'grok'], VendorCliNames::wordHits('/bin/grok -p'));
     }
 
     public function testMentionIsAnySubstringOfACommandName(): void
     {
         $this->assertTrue(VendorCliNames::mentionedIn('see .claude/skills'));
         $this->assertTrue(VendorCliNames::mentionedIn('"@google/gemini-cli": "1.0"'));
+        $this->assertTrue(VendorCliNames::mentionedIn('grok -p review'));
+        $this->assertTrue(VendorCliNames::mentionedIn('see grok-helper'));
         $this->assertFalse(VendorCliNames::mentionedIn('Claude Code, Codex and Gemini'));
+        $this->assertFalse(VendorCliNames::mentionedIn('Grok Build'));
     }
 }

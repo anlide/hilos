@@ -11,6 +11,7 @@ final class ReviewRunner
     private const string SCRIPT = <<<SH
         set -e
         cursor-agent --print
+        grok --print
         SH;
 
     // Not commands: the product name, a dot-directory, a sentence, a context file.

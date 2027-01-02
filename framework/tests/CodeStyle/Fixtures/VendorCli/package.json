@@ -2,6 +2,7 @@
   "name": "fixture-vendor-cli",
   "scripts": {
     "ai": "npx @anthropic-ai/claude-code -p hi",
+    "review": "grok -p review",
     "lint": "eslint . --ignore-pattern .claude"
   },
   "devDependencies": {
