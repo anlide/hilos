@@ -1,7 +1,6 @@
 import type { Page, TestInfo } from '@playwright/test'
-import { test, expect } from '../test.js'
-import { TABLE_VIEW_STORAGE_KEY } from '../../../../../framework/frontend/core/src/table/tableViewPreference.js'
 
+import { TABLE_VIEW_STORAGE_KEY } from '../../../../../core/src/table/tableViewPreference.js'
 import {
   clickSubmit,
   expectDataFreeDeparture,
@@ -47,7 +46,11 @@ import {
   type TableGeometryWatch,
   type TableGeometryProjection,
   typeInto,
-} from '../../../../../framework/frontend/e2e/index.js'
+} from '../../../../../e2e/index.js'
+import { standPath } from '../../../stand.js'
+import { expect, test } from '../../../test.js'
+
+// spec-owner: stand — the table geometry fixture, no product involved
 
 // Real Chromium layout of the public Vue renderer and shipped SDK Sass.
 // Controller/store inputs are synthetic. Server delivery belongs to bots.spec.
@@ -157,7 +160,7 @@ test.describe('wide', () => {
     await openTableFixture(
       expect,
       page,
-      '/__table_geometry/index.html',
+      standPath(import.meta.url),
       'geometry-fixture',
     )
     await expect(page.getByTestId('geometry-state')).toContainText('g:live')
@@ -894,7 +897,7 @@ test.describe('wide', () => {
     await openTableFixture(
       expect,
       page,
-      '/__table_geometry/index.html',
+      standPath(import.meta.url),
       'geometry-fixture',
     )
     await settleTableLayout(page)
@@ -1276,7 +1279,7 @@ test.describe('Tiles: public SDK at desktop width with synthetic ingress', () =>
     await openTableFixture(
       expect,
       page,
-      '/__table_geometry/index.html',
+      standPath(import.meta.url),
       'geometry-fixture',
     )
     await page.getByTestId('geometry-tiles').check()
@@ -1614,7 +1617,7 @@ test.describe('Tiles: public SDK at desktop width with synthetic ingress', () =>
     await openTableFixture(
       expect,
       page,
-      '/__table_geometry/index.html',
+      standPath(import.meta.url),
       'geometry-fixture',
     )
     await page.getByTestId('geometry-tiles').check()
@@ -1826,7 +1829,7 @@ test.describe('public SDK text reading with synthetic ingress', () => {
     await openTableFixture(
       expect,
       page,
-      '/__table_geometry/index.html',
+      standPath(import.meta.url),
       'geometry-fixture',
     )
   })
@@ -2193,7 +2196,7 @@ test.describe('public SDK text reading with synthetic ingress', () => {
       await openTableFixture(
         expect,
         page,
-        '/__table_geometry/index.html',
+        standPath(import.meta.url),
         'geometry-fixture',
       )
       await reading(page, { mode: 'lines', count: 3 }, content)
@@ -2246,7 +2249,7 @@ test.describe('text calibration regression', () => {
         await openTableFixture(
           expect,
           page,
-          '/__table_geometry/index.html',
+          standPath(import.meta.url),
           'geometry-fixture',
         )
         await page.getByTestId('geometry-height-mode').selectOption(mode)
@@ -2302,7 +2305,7 @@ test.describe('fixed rem text window stylesheet invalidation', () => {
       await openTableFixture(
         expect,
         page,
-        '/__table_geometry/index.html',
+        standPath(import.meta.url),
         'geometry-fixture',
       )
       await page.getByTestId('geometry-height-mode').selectOption('height')

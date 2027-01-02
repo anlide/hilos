@@ -2352,17 +2352,18 @@ T03 opens a modal from a tile and checks the focus trap and the return of focus
 to the opener, its replacement, search, or the table root.
 
 Today `sendViewport` records the request in the
-[Vue](../../../demo/pmd/frontend/tests/tableGeometry/TableGeometryFixture.vue#L276-L278),
-[React](../../../demo/solar-system-model/frontend/tests/tableGeometry/TableGeometryFixture.tsx#L321)
-and [Angular](../../../demo/online-testing/frontend/tests/tableGeometry/TableGeometryFixture.ts#L1045-L1046)
+[Vue](../../../framework/frontend/stands/vue/table/TableGeometryFixture.vue),
+[React](../../../demo/solar-system-model/frontend/tests/tableGeometry/TableGeometryFixture.tsx)
+and [Angular](../../../demo/online-testing/frontend/tests/tableGeometry/TableGeometryFixture.ts)
 fixtures. The test controls delivery of the response. Open the built page
 with [`openTableFixture`](testing-strategy.md#opening-a-product-page-or-a-component-stand).
 
 Follow the [migration map](testing-strategy.md#component-stand-migration-map)
 for each table. Keep product cases in the demo accessibility suites.
 
-- Chat's [SDK reading checks](../../../demo/chat/tests/e2e/tests/a11y.spec.ts#L764-L945)
-  move with the Vue table (not in the code yet — HIL-2930).
+- Vue's [SDK reading checks](../../../framework/frontend/stands/e2e/tests/vue/table/table-a11y.spec.ts)
+  (`SDK reading accessibility, synthetic fixture ingress`) now live on the Vue
+  table stand.
 - The shop's [SDK reading](../../../demo/ecommerce-shop/tests/e2e/tests/a11y.spec.ts#L40)
   and [Tiles checks](../../../demo/ecommerce-shop/tests/e2e/tests/a11y.spec.ts#L234)
   move with the React table (not in the code yet — HIL-2936).

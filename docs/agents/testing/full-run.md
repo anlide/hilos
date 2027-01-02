@@ -84,9 +84,10 @@ any demo steps. A failed build blocks the browser step even if a previous
 build left output on disk. `stands-e2e` collects artifacts from
 `framework/frontend/stands/e2e` and the runner takes down its test project.
 
-The Vue and React modals run here. Demos still build and test the fixtures they carry
-inside `<demo>-e2e`. [PMD's `test:e2e-full`](../../../demo/pmd/composer.json)
-runs `test:e2e-build` for the app, table and popup fixtures before bringing up
+The Vue modal and table and the React modal run here. Demos still build and
+test the fixtures they carry inside `<demo>-e2e`.
+[PMD's `test:e2e-full`](../../../demo/pmd/composer.json) runs `test:e2e-build`
+for the app and popup fixture before bringing up
 the daemon for Playwright. See the
 [migration map and standalone run](../frontend/testing-strategy.md#component-stand-migration-map).
 After a successful standalone build, `composer run test:framework:frontend:stands:e2e`

@@ -69,11 +69,11 @@ when its code lands, clearing its markers in that same commit under
 
 ### Run and clean up an active ordinary stand
 
-From the repository root, use the Chat commands and PMD geometry command below:
+From the repository root, use the Chat commands and PMD command below:
 
 ```bash
 composer -d demo/chat run test:e2e-full
-composer -d demo/pmd run test:e2e-full -- tests/table-geometry.spec.ts
+composer -d demo/pmd run test:e2e-full -- tests/appearance.spec.ts
 composer -d demo/chat run test:e2e-full -- --grep "<title>"
 composer -d demo/chat run test:down
 ```

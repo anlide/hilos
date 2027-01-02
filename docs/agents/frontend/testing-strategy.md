@@ -584,7 +584,7 @@ additions before execution, rather than freezing their file list today.
 
 | Target / view | Whole framework areas and current source specs | Activation and transfer owner |
 |---|---|---|
-| `pmd` / Vue | **Table geometry:** `pmd/table-geometry` (moved from chat in HIL-2016 slice 13). **Account/profile/security:** `pmd/{profile,profile-data,profile-time-zone,profile-session-time-zone,profile-photo}` (moved from chat in HIL-2016 slice 9); `pmd/{rename-moderation,account-deletion,account-merge,second-factor-mail}` (moved from chat in slice 10); `pmd/security-center` (moved from chat in slice 11). **Analytics:** `pmd/{analytics,analytics-browser-session}` (moved from chat in slice 11). **People/settings/Appearance:** `pmd/{users,settings,appearance}` (moved from binance-btc-tracker in HIL-2016 slice 12). | PMD active; all sixteen specs moved in slices 9–13. |
+| `pmd` / Vue | **Account/profile/security:** `pmd/{profile,profile-data,profile-time-zone,profile-session-time-zone,profile-photo}` (moved from chat in HIL-2016 slice 9); `pmd/{rename-moderation,account-deletion,account-merge,second-factor-mail}` (moved from chat in slice 10); `pmd/security-center` (moved from chat in slice 11). **Analytics:** `pmd/{analytics,analytics-browser-session}` (moved from chat in slice 11). **People/settings/Appearance:** `pmd/{users,settings,appearance}` (moved from binance-btc-tracker in HIL-2016 slice 12). **Table geometry:** moved from chat to PMD in HIL-2016 slice 13, then moved to the standalone Vue table stand [`/vue/table/`](../../../framework/frontend/stands/vue/table/index.html) (`framework/frontend/stands/e2e/tests/vue/table/table-geometry.spec.ts`). | PMD active; fifteen framework specs remain in PMD (all sixteen moved in slices 9–13, and `table-geometry` then moved to the Vue table stand). |
 | `roblox-game-server` / Vue | **Change Log/Moderation/Communications:** `roblox-game-server/{change-log,change-log-table,change-log-tables,moderation,communications}` (moved from chat in HIL-2017). **Theme:** `roblox-game-server/{theme-account,theme-guest}` (moved from chat in HIL-2017). **Daemon/Backup/Logs/maintenance:** `roblox-game-server/{daemon,backup,backup-reopen,logs,logs-rotation,maintenance-restore,maintenance-words}` (moved from binance-btc-tracker in HIL-2017). | Roblox Game Server active; all fourteen specs moved in HIL-2017. |
 | `solar-system-model` / React | **Account/profile:** `solar-system-model/{profile,profile-data,profile-time-zone,profile-photo,account-deletion}` (moved from tasks). **Theme/Analytics:** `solar-system-model/{theme-account,theme-guest,analytics,analytics-browser-session}` (moved from tasks). **Table geometry:** `solar-system-model/table-geometry` — the entire independent Geometry area split out of `ecommerce-shop/users`, with its React frontend fixture; the Users scenarios, F-001 included, moved on whole to `file-gallery-manager/users`. | Solar active; all ten specs moved. |
 | `file-gallery-manager` / React | **i18n lifecycle:** `file-gallery-manager/{i18n-country-names,i18n-country,i18n-language-names,i18n-language,i18n-locale,i18n-overview}` (moved from tasks). **Daemon/Change Log/Communications:** `file-gallery-manager/{daemon,change-log,change-log-table,change-log-tables,communications}` (moved from tasks). **Users:** `file-gallery-manager/users` — the entire Users remainder of `ecommerce-shop/users` after Geometry was separated, including F-001 (moved from ecommerce-shop). | Gallery active; all twelve specs moved. |
@@ -601,12 +601,12 @@ the Users remainder of the shop moved whole to
 [`users.spec.ts`](../../../demo/file-gallery-manager/tests/e2e/tests/users.spec.ts)
 of File Gallery Manager. Geometry's fixture moves with its consumer.
 The existing examples are
-[`TableGeometryFixture.vue`](../../../demo/pmd/frontend/tests/tableGeometry/TableGeometryFixture.vue)
-and
+[`TableGeometryFixture.vue`](../../../framework/frontend/stands/vue/table/TableGeometryFixture.vue)
+(now on the standalone Vue table stand) and
 [`TableGeometryFixture.tsx`](../../../demo/solar-system-model/frontend/tests/tableGeometry/TableGeometryFixture.tsx).
-A donor whose accessibility checks still open the fixture builds it from that
-one source with its own dependencies into its own output, as chat does from
-PMD's and the shop from Solar's. For those consumers see
+A donor whose accessibility checks still open a demo-hosted fixture builds it
+from that one source with its own dependencies into its own output, as the
+shop does from Solar's. For those consumers see
 [table stand checks](table-subscription.md#table-stand-checks).
 
 Each activation carries the required frontend wiring, fixtures, preparation and
@@ -897,8 +897,9 @@ and the re-check of an open admin and profile on sign-out. The view-only
 takeover test parked by the owner stays in chat's `impersonation-settings` —
 the write it is refused is a chat message.
 
-PMD currently carries the sixteen transferred specs. Its
-[`table-geometry`](#component-stand-migration-map) runs on the Vue SDK fixture.
+PMD currently carries fifteen transferred framework specs;
+[`table-geometry`](#component-stand-migration-map) moved to the standalone
+Vue table stand `/vue/table/`.
 The framework feature specs are `profile`, `profile-data`, `profile-time-zone`,
 `profile-session-time-zone`,
 `profile-photo`, `rename-moderation`, `account-deletion`, `account-merge`,
@@ -979,15 +980,15 @@ when it becomes a framework spec. Apply the split rule above with the
 following transition for existing table stand coverage. Check ownership
 manually.
 
-Keep the current mixed groups in Chat and Ecommerce Shop `a11y.spec.ts`
-together until their table moves, including when editing a neighboring product
-case. Keep PMD's `table-geometry` in its current demo placement until the Vue
-table move. Follow [table stand checks](table-subscription.md#table-stand-checks)
+Keep the current mixed groups in Ecommerce Shop `a11y.spec.ts` together until
+React's table moves, including when editing a neighboring product case.
+Follow [table stand checks](table-subscription.md#table-stand-checks)
 for the SDK groups whose registrations move. The product cases stay in the
 demo suites.
 
-- Chat's SDK reading group and PMD's `table-geometry` move with Vue's table
-  (not in the code yet — HIL-2930).
+- Vue's table geometry and SDK reading checks now live on the standalone Vue
+  table stand (`framework/frontend/stands/e2e/tests/vue/table/table-geometry.spec.ts`
+  and `framework/frontend/stands/e2e/tests/vue/table/table-a11y.spec.ts`).
 - Ecommerce Shop's SDK reading and Tiles groups move with React's table
   (not in the code yet — HIL-2936).
 
@@ -2560,7 +2561,7 @@ later states. Do not compare bookmarks or take a new baseline after the action.
 #### Blocked actions
 
 A visible rectangle does not prove a click can reach the button. In
-[PMD's G11](../../../demo/pmd/tests/e2e/tests/table-geometry.spec.ts#L252-L305),
+[the Vue table stand's G11](../../../framework/frontend/stands/e2e/tests/vue/table/table-geometry.spec.ts),
 start `watchTableFirstLive` on the mounted empty table, append the first row
 and wait for the row and its layout. The watch's
 [`check()`](../../../framework/frontend/e2e/geometry.ts#L2196-L2208) verifies
@@ -2913,7 +2914,7 @@ backend require a running daemon. A static SDK stand needs only its built
 page and assets, even though today's demo cycle also starts the backend.
 See [build-and-docker.md](build-and-docker.md) for the environment.
 
-For the Vue and React modals, use the [standalone build and run](#standalone-build-and-run).
+For the Vue modal and table and the React modal, use the [standalone build and run](#standalone-build-and-run).
 Demos still build the fixtures they carry during `test:e2e-build` and run
 their specs through the demo's Playwright entry. Use [the demo cycle below](#running-the-whole-suite)
 for those fixtures. Keep the [static entry helper](#opening-a-product-page-or-a-component-stand)
@@ -2934,7 +2935,7 @@ for the additional accessibility consumers and the separate sorting changes.
 
 | SDK | modal | popup | date-time-picker | table |
 |---|---|---|---|---|
-| vue | [`/vue/modal/`](../../../framework/frontend/stands/vue/modal/index.html) | Move from `pmd` (not in the code yet — HIL-2928) | Move from `chat` (not in the code yet — HIL-2929) | Move from `pmd` (not in the code yet — HIL-2930) |
+| vue | [`/vue/modal/`](../../../framework/frontend/stands/vue/modal/index.html) | Move from `pmd` (not in the code yet — HIL-2928) | Move from `chat` (not in the code yet — HIL-2929) | [`/vue/table/`](../../../framework/frontend/stands/vue/table/index.html) |
 | react | [`/react/modal/`](../../../framework/frontend/stands/react/modal/index.html) | Move from `ecommerce-shop` (not in the code yet — HIL-2934) | Move from `ecommerce-shop` (not in the code yet — HIL-2935) | Move from `solar-system-model` (not in the code yet — HIL-2936) |
 | angular | Move from `online-testing` (not in the code yet — HIL-2937) | Move from `online-testing` (not in the code yet — HIL-2938) | Move from `online-testing` (not in the code yet — HIL-2939) | Move from `online-testing` (not in the code yet — HIL-2940) |
 
@@ -2964,11 +2965,11 @@ for the additional accessibility consumers and the separate sorting changes.
    before launching Playwright. The config requires an HTTPS root in
    `BASE_URL` and verifies the built list and its `index.html` files.
    The command fails on an empty selection and rejects `--pass-with-no-tests`.
-4. Opening `/vue/modal/` or `/react/modal/` directly and pressing F5 load the
-   same built page and its assets. The catalog at the root of the server,
-   `https://localhost:8449/`, lists the built stands and links to
-   `/<frontend>/<component>/`. On a machine that runs the preview lane,
-   `https://stands.hilos/` shows the same server; see
+4. Opening `/vue/modal/`, `/vue/table/` or `/react/modal/` directly and
+   pressing F5 load the same built page and its assets. The catalog at the
+   root of the server, `https://localhost:8449/`, lists the built stands and
+   links to `/<frontend>/<component>/`. On a machine that runs the preview
+   lane, `https://stands.hilos/` shows the same server; see
    [Published ports bind to loopback](build-and-docker.md#published-ports-bind-to-loopback-the-bind-host-knob).
 
 The three SDK projects take their local specs from
@@ -2978,11 +2979,14 @@ page needs no entry there. The test follows the page's link from the catalog,
 waits for the page's `main`, reloads and waits again. A script, stylesheet or
 font that failed to load on the way turns it red.
 After a successful build, select by local file, test name or project. For the
-Vue or React modal, use its local spec path or the `modal geometry` group
-title.
+Vue modal and table or the React modal, use their local spec paths or group
+titles (such as `modal geometry` or
+`SDK reading accessibility, synthetic fixture ingress`).
 
 ```bash
 composer run test:framework:frontend:stands:e2e -- tests/vue/modal/modal-geometry.spec.ts
+composer run test:framework:frontend:stands:e2e -- tests/vue/table/table-geometry.spec.ts
+composer run test:framework:frontend:stands:e2e -- tests/vue/table/table-a11y.spec.ts
 composer run test:framework:frontend:stands:e2e -- tests/react/modal/modal-geometry.spec.ts
 composer run test:framework:frontend:stands:e2e -- --project=vue --grep 'modal geometry' --repeat-each=3
 composer run test:framework:frontend:stands:e2e -- --project=react --grep 'modal geometry'

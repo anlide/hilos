@@ -108,11 +108,10 @@ use `$hilos-testing-cli`.
    the imports, above the header; a framework spec has no line. Whole tests
    of both sides in one file mean a split, with the framework half keeping
    the file name; one assertion of the other side does not.
-   Keep Chat's and Ecommerce Shop's mixed SDK and product groups in their
-   current `a11y.spec.ts` files through product edits until the Vue table move
-   (HIL-2930) and React table move (HIL-2936), respectively. Keep PMD's
-   `table-geometry` in PMD until HIL-2930. The linked rule identifies the
-   groups that move with the table. Product cases stay in the demo.
+   Keep Ecommerce Shop's mixed SDK and product groups in its current
+   `a11y.spec.ts` file through product edits until the React table move
+   (HIL-2936). The linked rule identifies the groups that move with the table.
+   Product cases stay in the demo.
 4. Use the configured desktop viewport and light theme. Follow
    [Light theme, desktop width](../../docs/agents/frontend/testing-strategy.md#light-theme-desktop-width--no-dark-theme-and-no-narrow-screen)
    for the theme choice exception and the exact-path permission to run a
